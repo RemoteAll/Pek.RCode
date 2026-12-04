@@ -45,6 +45,10 @@ pub struct MysqlSession {
     conn: Conn,
     /// 列名 + 列元信息缓存（SQL → 列信息；同构查询不再重建）
     column_cache: HashMap<String, ColumnCacheEntry>,
+    /// 服务端表名是否**区分大小写**（`@@lower_case_table_names = 0`，Linux 默认）。
+    ///
+    /// `None` = 尚未探测；首次判表存在性时读一次并缓存（连接内存态，不占往返）。
+    case_sensitive_tables: Option<bool>,
 }
 
 /// 列名缓存容量（SQL → 列信息）：超出后整表清空，动态 SQL 不会无界增长。
@@ -65,12 +69,38 @@ impl MysqlSession {
         Ok(Self {
             conn,
             column_cache: HashMap::new(),
+            case_sensitive_tables: None,
         })
+    }
+
+    /// 表名比对条件（见 [`table_name_match_condition`]）：服务器规则**探测一次后缓存**。
+    ///
+    /// 读不到 `@@lower_case_table_names` 时按「不区分大小写」处理 —— 与历史行为一致，
+    /// 宁可漏建也不会把同名不同大小写的表重复建出来。
+    fn table_name_match(&mut self) -> &'static str {
+        let sensitive = match self.case_sensitive_tables {
+            Some(v) => v,
+            None => {
+                let v: Option<i64> = self
+                    .conn
+                    .query_first("SELECT @@lower_case_table_names")
+                    .ok()
+                    .flatten();
+                let sensitive = v == Some(0);
+                self.case_sensitive_tables = Some(sensitive);
+                sensitive
+            }
+        };
+        table_name_match_condition(sensitive)
     }
 
     /// 执行查询并构建结果集（owned / borrowed 两条参数入口共用）。
     fn query_with_values(&mut self, sql: &str, values: Vec<Value>) -> Result<RowSet> {
-        let Self { conn, column_cache } = self;
+        let Self {
+            conn,
+            column_cache,
+            ..
+        } = self;
         let result = conn.exec_iter(sql, values).map_err(map_err)?;
 
         // 列名 + 列元信息按 SQL 缓存：分页/条件只有参数不同的同构查询不再每轮重建
@@ -681,11 +711,14 @@ impl SqlSession for MysqlSession {
     }
 
     fn table_exists(&mut self, table: &str) -> Result<bool> {
+        let cond = self.table_name_match();
         let count: Option<i64> = self
             .conn
             .exec_first(
-                "SELECT COUNT(*) FROM information_schema.tables \
-                 WHERE table_schema = DATABASE() AND LOWER(table_name) = LOWER(?)",
+                &format!(
+                    "SELECT COUNT(*) FROM information_schema.tables \
+                     WHERE table_schema = DATABASE() AND {cond}"
+                ),
                 (table,),
             )
             .map_err(map_err)?;
@@ -693,16 +726,36 @@ impl SqlSession for MysqlSession {
     }
 
     fn table_columns(&mut self, table: &str) -> Result<Vec<String>> {
+        let cond = self.table_name_match();
         let names: Vec<String> = self
             .conn
             .exec(
-                "SELECT column_name FROM information_schema.columns \
-                 WHERE table_schema = DATABASE() AND LOWER(table_name) = LOWER(?) \
-                 ORDER BY ordinal_position",
+                &format!(
+                    "SELECT column_name FROM information_schema.columns \
+                     WHERE table_schema = DATABASE() AND {cond} \
+                     ORDER BY ordinal_position"
+                ),
                 (table,),
             )
             .map_err(map_err)?;
         Ok(names)
+    }
+}
+
+/// 表名比对条件（**按服务器规则**）：
+///
+/// - `@@lower_case_table_names = 0`（Linux 默认，区分大小写）→ `BINARY table_name = ?`；
+/// - 其它（Windows/macOS，库端把名字折成小写或比较时忽略大小写）→ `LOWER(...) = LOWER(?)`。
+///
+/// 为什么必须区分：MySQL 在区分大小写的服务器上 `Area` 与 `area` 是**两张不同的表**。
+/// 若判存在性时永远忽略大小写，模型写 `area`、库里只有 C# 建的 `Area` 时会被误判成
+/// 「已存在」→ `sync_schema` 直接跳过建表（也没有任何告警），随后按模型名查询就报
+/// `ERROR 1146 Table '…area' doesn't exist`（2026-12-04 现场，账号明明有 CREATE 权限）。
+fn table_name_match_condition(case_sensitive: bool) -> &'static str {
+    if case_sensitive {
+        "BINARY table_name = ?"
+    } else {
+        "LOWER(table_name) = LOWER(?)"
     }
 }
 
@@ -733,6 +786,17 @@ mod tests {
         assert_eq!(s.port, 3306);
         assert_eq!(s.user, "root");
         assert_eq!(s.database, None);
+    }
+
+    /// 表名比对必须跟服务器规则走：`lower_case_table_names = 0`（Linux 默认）上
+    /// `Area` 与 `area` 是两张表，用 `LOWER()` 比会把「不存在」误判成「存在」。
+    #[test]
+    fn table_name_match_follows_server_case_rule() {
+        assert_eq!(table_name_match_condition(true), "BINARY table_name = ?");
+        assert_eq!(
+            table_name_match_condition(false),
+            "LOWER(table_name) = LOWER(?)"
+        );
     }
 
     #[test]
