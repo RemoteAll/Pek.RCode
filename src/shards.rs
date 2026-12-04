@@ -938,17 +938,33 @@ pub fn resolve_table_dal_from(
         return Ok(Some(dal));
     }
     for root in config_roots {
-        let Ok(Some(file)) = crate::database::DatabaseFile::load(root) else {
-            continue;
+        let file = match crate::database::DatabaseFile::load(root) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            // **配置文件存在但解析失败时不能静默降级**：旧写法 `let Ok(Some(..)) = .. else { continue }`
+            // 会把「写好但写错」的 Database.toml 当成「没配」，默默连到本地 SQLite，
+            // 运维看到的就是「数据不知去哪了」（2026-12-04 测试实测到该静默分支）。
+            Err(e) => {
+                return Err(Error::Unsupported(format!(
+                    "解析 {} 失败：{e}",
+                    crate::database::file_path(root).display()
+                )))
+            }
         };
-        let Some(entry) = file.connections.get(conn) else {
+        // 本 root 没有这个连接名 → 换下一个候选目录（大小写不敏感，与 `MapTo` 同口径）
+        if !file.connections.keys().any(|k| k.eq_ignore_ascii_case(conn)) {
             continue;
-        };
+        }
         let model = base_dal
             .model()
             .cloned()
             .ok_or_else(|| Error::Model("基础连接未加载数据模型，无法打开具名连接".into()))?;
-        let conn_str = crate::database::resolve_connection(root, entry.connection_string())
+        // **必须用方法版 `resolve_connection`**：它会跟随 C# 原生的 `MapTo=<连接名>` 别名。
+        // 用自由函数 `database::resolve_connection` 只会把相对路径结对化，
+        // `MapTo=main` 会被当成真连接串去开库 → 运行期报
+        // 「无法识别数据库类型，请在连接串中指定 provider=…」（2026-12-04 现场）。
+        let conn_str = file
+            .resolve_connection(root, conn)
             .map_err(Error::Unsupported)?;
         let dal = Dal::open_with_model(&conn_str, (*model).clone())?;
         // 只建「属于该连接」的表（`include_model_level=false`），与自动建库分支同口径
@@ -1016,17 +1032,28 @@ pub fn open_table_dal_from(
         return Ok(Some(dal));
     }
     for root in config_roots {
-        let Ok(Some(file)) = crate::database::DatabaseFile::load(root) else {
-            continue;
+        let file = match crate::database::DatabaseFile::load(root) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            // 同 `resolve_table_dal_from`：配置写错要报错，不能静默建本地库。
+            Err(e) => {
+                return Err(Error::Unsupported(format!(
+                    "解析 {} 失败：{e}",
+                    crate::database::file_path(root).display()
+                )))
+            }
         };
-        let Some(entry) = file.connections.get(conn) else {
+        // 本 root 没有这个连接名 → 换下一个候选目录
+        if !file.connections.keys().any(|k| k.eq_ignore_ascii_case(conn)) {
             continue;
-        };
+        }
         let model = base_dal
             .model()
             .cloned()
             .ok_or_else(|| Error::Model("基础连接未加载数据模型，无法打开具名连接".into()))?;
-        let conn_str = crate::database::resolve_connection(root, entry.connection_string())
+        // 同 `resolve_table_dal_from`：用方法版解析，跟随 `MapTo=` 别名。
+        let conn_str = file
+            .resolve_connection(root, conn)
             .map_err(Error::Unsupported)?;
         let dal = Dal::open_with_model(&conn_str, (*model).clone())?;
         dal.sync_schema_for(Some(conn), false, false)?;
@@ -2001,5 +2028,61 @@ mod tests {
         // 默认目录 = {程序目录}/Data（未经 set_auto_db_dir 覆盖时；对齐 C# `Setting.DataPath`）
         let dir = auto_db_dir();
         assert!(dir.ends_with("Data"), "默认自动目录应以 Data 结尾：{dir:?}");
+    }
+
+    /// 表级连接写成 `MapTo=<连接名>` 时必须**展开成真实连接串**再开库。
+    ///
+    /// 回归点（2026-12-04 现场）：`IoTData = "MapTo=main"` 被当成真连接串，
+    /// 运行期报「无法识别数据库类型，请在连接串中指定 provider=…」。
+    #[test]
+    fn table_conn_map_to_is_resolved_before_open() {
+        let root = std::env::temp_dir().join(format!(
+            "rcode-mapto-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg_dir = root.join("Config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let main_db = root.join("main.db");
+        // Windows 路径含反斜杠，写进 TOML 基本字符串会变成非法转义（`\\U`）→ 整份配置解析失败，
+        // 服务就偷偷走了自动建库分支（这正是本测试第一版踩到的坑）。统一用正斜杠。
+        let main_db_toml = main_db.to_string_lossy().replace('\\', "/");
+        let toml = format!(
+            "Default = \"main\"\n\n[Connections.main]\nConnectionString = \"Data Source={};Provider=SQLite\"\n\n[Connections.IoTData]\nConnectionString = \"MapTo=main\"\n",
+            main_db_toml
+        );
+        std::fs::write(cfg_dir.join("Database.toml"), toml).unwrap();
+
+        let model = crate::EntityModel::parse(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<EntityModel><Tables></Tables></EntityModel>",
+        )
+        .unwrap();
+        let base_dal = Dal::open_with_model("Data Source=:memory:;Provider=SQLite", model).unwrap();
+
+        let opened = open_table_dal_from(
+            Some("IoTData"),
+            Some("IOT"),
+            &base_dal,
+            &[root.as_path()],
+            Some(root.as_path()),
+        )
+        .expect("MapTo=main 应被展开成真实连接串（旧实现会报「无法识别数据库类型」）");
+        let Some(dal) = opened else {
+            panic!("IoTData 与基础连接不同名，应返回独立 Dal");
+        };
+        assert_eq!(dal.kind(), crate::DatabaseKind::Sqlite, "应打开 main 的 SQLite 库");
+        // 走了 `Database.toml` 分支（而不是第 4 步的自动建库）：
+        // 自动建库会在 auto_dir 下建 `IoTData.db`，这里必须没有。
+        // 注：`main.db` 文件是 SQLite 惰性创建的，不能用它判断（连上去才算建）。
+        assert!(
+            !root.join("IoTData.db").exists(),
+            "配了 MapTo 就不应再走自动建库分支"
+        );
+
+        unregister_connection("IoTData");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
