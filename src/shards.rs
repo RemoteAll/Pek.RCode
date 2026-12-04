@@ -47,7 +47,7 @@
 //!   以及 `\x` / `'...'` 字面量转义；`ddd` / `MMMM` 等名称形式按数字处理。
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
@@ -900,6 +900,143 @@ pub fn resolve_table_dal(
     Ok(Some(with_lower_ascii(conn, |lower| {
         map.entry(lower.to_string()).or_insert(auto).clone()
     })))
+}
+
+/// 解析**表级 `ConnName`**，并支持从 `Config/Database.toml` 读取**具名连接**。
+///
+/// 为什么需要这个入口：`resolve_table_dal` 只会「已注册 → 用注册的；否则自动建本地 SQLite」，
+/// 不读配置文件。应用侧（如 DH.IOT）为了支持 `[Connections.IoTData]` 曾各自复制一份解析规则，
+/// 导致「面板看到的连接」与「运行期用的连接」两套逻辑。连接规则属于 ORM，统一收敛在这里。
+///
+/// 解析顺序（与 C# `DAL.Init` 一致）：
+/// 1. 表级 `ConnName` 为空 / 与基础连接同名 → `Ok(None)`（沿用当前 `Dal`）；
+/// 2. 已 [`register_connection`] 注册 → 用注册的；
+/// 3. `config_roots` 里某个 `{root}/Config/Database.toml` 有同名连接 → 打开它（按该连接建表）；
+/// 4. 都没有 → 回退 [`resolve_table_dal`]（按 C# 规则自动建 `{auto_db_dir}/{连接名}.db`）。
+///
+/// # 参数
+/// - `table_conn`：表级 `ConnName`。
+/// - `base_conn`：模型级 `ConnName`（当前 `Dal` 代表的连接）。
+/// - `base_dal`：当前模型所在的 `Dal`（用于克隆模型）。
+/// - `config_roots`：配置文件搜索目录（按顺序，通常 `[部署根, 本服务目录]`）。
+///
+/// # 返回值
+/// `Ok(None)` 表示沿用调用方会话。
+pub fn resolve_table_dal_from(
+    table_conn: Option<&str>,
+    base_conn: Option<&str>,
+    base_dal: &Dal,
+    config_roots: &[&Path],
+) -> Result<Option<Arc<Dal>>> {
+    let Some(conn) = table_conn.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if base_conn.is_some_and(|c| c.eq_ignore_ascii_case(conn)) {
+        return Ok(None);
+    }
+    if let Some(dal) = registered_connection(conn) {
+        return Ok(Some(dal));
+    }
+    for root in config_roots {
+        let Ok(Some(file)) = crate::database::DatabaseFile::load(root) else {
+            continue;
+        };
+        let Some(entry) = file.connections.get(conn) else {
+            continue;
+        };
+        let model = base_dal
+            .model()
+            .cloned()
+            .ok_or_else(|| Error::Model("基础连接未加载数据模型，无法打开具名连接".into()))?;
+        let conn_str = crate::database::resolve_connection(root, entry.connection_string())
+            .map_err(Error::Unsupported)?;
+        let dal = Dal::open_with_model(&conn_str, (*model).clone())?;
+        // 只建「属于该连接」的表（`include_model_level=false`），与自动建库分支同口径
+        dal.sync_schema_for(Some(conn), false, false)?;
+        let dal = Arc::new(dal);
+        let mut map = connections().lock().unwrap_or_else(|e| e.into_inner());
+        return Ok(Some(with_lower_ascii(conn, |lower| {
+            map.entry(lower.to_string()).or_insert(dal).clone()
+        })));
+    }
+    resolve_table_dal(table_conn, base_conn, base_dal)
+}
+
+/// 在指定目录下按 C# 规则自动建 SQLite（**不写全局缓存**）。
+///
+/// 与 [`open_auto_sqlite`] 的区别：库文件目录由调用方给（如应用部署根 `{base}/Data`），
+/// 且不写进程级 `connections()` 注册表 —— 多实例/并行单测各自独立，不会串库。
+fn open_auto_sqlite_in(name: &str, base_dal: &Dal, dir: &Path) -> Result<Arc<Dal>> {
+    validate_conn_name(name)?;
+    let model = base_dal.model().cloned().ok_or_else(|| {
+        Error::Model("基础连接未加载数据模型，无法按连接名自动创建 SQLite 库".into())
+    })?;
+    let _ = std::fs::create_dir_all(dir);
+    let conn = format!(
+        "Data Source={};Provider=SQLite",
+        dir.join(format!("{name}.db")).display()
+    );
+    let dal = Dal::open_with_model(&conn, (*model).clone())?;
+    dal.sync_schema_for(Some(name), false, false)?;
+    Ok(Arc::new(dal))
+}
+
+/// 解析**表级 `ConnName`** 并按实例返回 `Dal`（**不写全局注册表**）。
+///
+/// 供「同一进程内可能有多套库」（应用切库、并行单测）的场景使用：
+/// 结果由调用方（如 DH.IOT 的 `Db`）按实例缓存，避免不同 base 共用一份 `Dal`。
+///
+/// 解析顺序（与 C# `DAL.Init` 一致）：
+/// 1. 表级 `ConnName` 为空 / 与基础连接同名 → `Ok(None)`（沿用调用方会话）；
+/// 2. 已 [`register_connection`] 注册 → 用注册的；
+/// 3. `config_roots` 里某个 `{root}/Config/Database.toml` 有同名连接 → 打开（按该连接建表）；
+/// 4. 都没有 → 在 `auto_dir` 下建 `{连接名}.db`（`auto_dir = None` 时用 [`auto_db_dir`]）。
+///
+/// # 参数
+/// - `table_conn` / `base_conn` / `base_dal`：同 [`resolve_table_dal_from`]。
+/// - `config_roots`：配置文件搜索目录。
+/// - `auto_dir`：自动建库目录（`None` = 全局 `auto_db_dir()`）。
+///
+/// # 返回值
+/// `Ok(None)` = 沿用调用方会话。
+pub fn open_table_dal_from(
+    table_conn: Option<&str>,
+    base_conn: Option<&str>,
+    base_dal: &Dal,
+    config_roots: &[&Path],
+    auto_dir: Option<&Path>,
+) -> Result<Option<Arc<Dal>>> {
+    let Some(conn) = table_conn.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if base_conn.is_some_and(|c| c.eq_ignore_ascii_case(conn)) {
+        return Ok(None);
+    }
+    if let Some(dal) = registered_connection(conn) {
+        return Ok(Some(dal));
+    }
+    for root in config_roots {
+        let Ok(Some(file)) = crate::database::DatabaseFile::load(root) else {
+            continue;
+        };
+        let Some(entry) = file.connections.get(conn) else {
+            continue;
+        };
+        let model = base_dal
+            .model()
+            .cloned()
+            .ok_or_else(|| Error::Model("基础连接未加载数据模型，无法打开具名连接".into()))?;
+        let conn_str = crate::database::resolve_connection(root, entry.connection_string())
+            .map_err(Error::Unsupported)?;
+        let dal = Dal::open_with_model(&conn_str, (*model).clone())?;
+        dal.sync_schema_for(Some(conn), false, false)?;
+        return Ok(Some(Arc::new(dal)));
+    }
+    let dir = match auto_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => auto_db_dir(),
+    };
+    Ok(Some(open_auto_sqlite_in(conn, base_dal, &dir)?))
 }
 
 /// 解析分片对应的数据访问层（对应 C# `DAL.Create(shard.ConnName)` 的连接解析）：
