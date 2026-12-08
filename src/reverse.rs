@@ -42,7 +42,12 @@ impl Dal {
     pub fn read_tables(&self, session: &mut dyn SqlSession) -> Result<Vec<TableMeta>> {
         self.ensure_reverse_supported()?;
         let infos = catalog::read_tables(session, self.kind(), None)?;
-        Ok(infos.into_iter().map(to_table_meta).collect())
+        Ok(infos
+            .into_iter()
+            // 结构版本表是 ORM 自己的元数据，不是业务表（否则反向工程/代码生成会把它当实体）
+            .filter(|i| !is_orm_meta_table(&i.name))
+            .map(to_table_meta)
+            .collect())
     }
 
     /// 按表名读取表定义（供 `rcodegen --table` 等按需反向使用）。
@@ -56,7 +61,11 @@ impl Dal {
     ) -> Result<Vec<TableMeta>> {
         self.ensure_reverse_supported()?;
         let infos = catalog::read_tables(session, self.kind(), Some(names))?;
-        Ok(infos.into_iter().map(to_table_meta).collect())
+        Ok(infos
+            .into_iter()
+            .filter(|i| !is_orm_meta_table(&i.name))
+            .map(to_table_meta)
+            .collect())
     }
 
     /// 校验当前数据库是否支持反向工程。
@@ -80,6 +89,11 @@ impl Dal {
 }
 
 /// 目录信息 → 模型表定义。
+/// ORM 自身的元数据表（结构版本记录），反向工程必须跳过。
+fn is_orm_meta_table(name: &str) -> bool {
+    name.eq_ignore_ascii_case(crate::migrations::HISTORY_TABLE) || name.starts_with("__ZCode")
+}
+
 fn to_table_meta(info: catalog::TableInfo) -> TableMeta {
     TableMeta {
         name: info.name,

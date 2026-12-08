@@ -98,6 +98,7 @@ pub mod clickhouse;
 pub mod codegen;
 pub mod common;
 pub mod dal;
+pub mod migrations;
 pub mod data_access;
 #[cfg(feature = "database")]
 pub mod database;

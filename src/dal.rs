@@ -1514,7 +1514,18 @@ impl Dal {
                 }
             }
             if let Some(sql) = self.kind.create_index_sql(table, idx) {
-                match self.exec_ddl(session, mode, report, &sql) {
+                let mut result = self.exec_ddl(session, mode, report, &sql);
+                // MySQL 1071：`COMPACT`/`REDUNDANT` 行格式的索引键上限只有 767 字节
+                // （utf8mb4 下 `varchar(200)` 就占 800 字节，再叠一列必然超限）。
+                // 索引增删本属低风险结构项，不该让运维手工执行 DDL：先把行格式放开成
+                // `DYNAMIC`（无损、不动数据）再重试一次；服务端不支持时按原错误交人工。
+                if let Err(e) = &result
+                    && is_key_length_exceeded(e)
+                    && relax_row_format_on(self.kind, session, table_name)
+                {
+                    result = self.exec_ddl(session, mode, report, &sql);
+                }
+                match result {
                     Ok(()) => {
                         report
                             .added_indexes
@@ -1767,7 +1778,7 @@ impl Dal {
     /// <param name="mode">该表生效档位</param>
     /// <param name="report">同步报告</param>
     /// <param name="sql">DDL 语句</param>
-    fn exec_ddl(
+    pub(crate) fn exec_ddl(
         &self,
         session: &mut dyn SqlSession,
         mode: Migration,
@@ -2818,6 +2829,58 @@ fn is_generated_column_order_error(err: &Error) -> bool {
 /// `pub(crate)`：`meta.rs` 的在线库管理 DDL 也要复用它（别各写一套）。
 pub(crate) fn is_prefix_key_too_long(err: &Error) -> bool {
     matches!(err, Error::Db(msg) if msg.contains("ERROR 1089"))
+}
+
+/// MySQL 1071：索引键超过**行格式**允许的长度（`COMPACT`/`REDUNDANT` 只有 767 字节）。
+///
+/// 典型现场：表是老库按 `COMPACT` 建的，而模型里 `varchar(200)` 在 utf8mb4 下占 800 字节，
+/// 再叠一列（如 `int` 4 字节）必然超限。三种改法里**只有放开行格式是无损的**
+/// （索引加前缀会改变唯一性语义、缩短列会截断数据）→ 由 [`relax_row_format_on`] 自动执行。
+///
+/// 与 1089 的区别：1089 是「前缀比列还长」（SQL 写错了），1071 是「列本身加起来就超过行格式上限」
+/// （表结构/服务端配置问题），所以不能靠改 SQL 解决。
+pub(crate) fn is_key_length_exceeded(err: &Error) -> bool {
+    matches!(err, Error::Db(msg)
+        if msg.contains("ERROR 1071") || msg.contains("Specified key was too long"))
+}
+
+/// 把表行格式改成 `DYNAMIC`（仅 MySQL），突破 `COMPACT`/`REDUNDANT` 的 767 字节索引键上限。
+///
+/// `ALTER TABLE ... ROW_FORMAT=DYNAMIC` **不改数据、不改列语义**，只让索引键上限从 767 字节
+/// 提升到 3072 字节（还需服务端 `innodb_large_prefix=ON`，MySQL 5.7+/8 默认开启）。
+///
+/// 失败（MyISAM / 5.6 Antelope / 无 ALTER 权限）**不抛错**：返回 `false` 让调用方按原错误交人工，
+/// 具体原因用 `eprintln!` 落到启动日志（不吞异常）。
+///
+/// # 参数
+/// - `kind`：数据库方言（非 MySQL 直接返回 `false`）
+/// - `session`：执行 DDL 的会话
+/// - `table_name`：物理表名
+///
+/// # 返回值
+/// 是否真的改成功（调用方据此决定要不要重试原 DDL）
+pub(crate) fn relax_row_format_on(
+    kind: DatabaseKind,
+    session: &mut dyn SqlSession,
+    table_name: &str,
+) -> bool {
+    if kind != DatabaseKind::MySql {
+        return false;
+    }
+    let sql = format!("ALTER TABLE {} ROW_FORMAT=DYNAMIC", kind.quote(table_name));
+    match session.execute_ddl(&sql) {
+        Ok(_) => {
+            eprintln!(
+                "[schema] 表 {table_name} 行格式已改为 DYNAMIC（原 COMPACT/REDUNDANT 的 \
+                 767 字节索引键上限不够用），即将重试原 DDL"
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!("[schema] 表 {table_name} 行格式调整失败，按原错误交人工：{e}\n  SQL: {sql}");
+            false
+        }
+    }
 }
 
 /// 去掉 MySQL 索引 DDL 里的 `(191)` 前缀（1089 降级重试用）。
@@ -4548,6 +4611,26 @@ mod tests {
         )));
         assert!(!is_prefix_key_too_long(&Error::Db(
             "ERROR 1170 BLOB/TEXT column used in key specification without a key length".into()
+        )));
+    }
+
+    /// 1071（索引键超过行格式上限）与 1089（前缀比列长）是两回事：
+    /// 前者靠「放开行格式」自愈，后者靠「去掉前缀」，识别错了就会拿到错误的兜底动作。
+    #[test]
+    fn mysql_1071_key_length_recognized_separately_from_1089() {
+        let e1071 = Error::Db(
+            "ERROR 1071 (42000): Specified key was too long; max key length is 767 bytes".into(),
+        );
+        assert!(is_key_length_exceeded(&e1071));
+        assert!(!is_prefix_key_too_long(&e1071));
+
+        let e1089 = Error::Db("ERROR 1089 Incorrect prefix key".into());
+        assert!(is_prefix_key_too_long(&e1089));
+        assert!(!is_key_length_exceeded(&e1089));
+
+        // 别的错误不能被当成 1071（否则会去 ALTER 行格式，白改一张表）
+        assert!(!is_key_length_exceeded(&Error::Db(
+            "ERROR 1062 Duplicate entry 'a' for key 'ix'".into()
         )));
     }
 
