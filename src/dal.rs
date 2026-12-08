@@ -2097,11 +2097,15 @@ impl Dal {
         {
             return None;
         }
-        if col.length == db_col.length {
+        // 模型侧用 XCode 生效长度（未声明 → 50，显式 Text → 0），否则
+        // 「模型没写 Length」会和 C# 建的 `varchar(50)` 被判成「需要改类型」，
+        // `Full` 档就会把短列改成 longtext。
+        let model_len = col.effective_length();
+        if model_len == db_col.length {
             return None;
         }
         let limit = self.kind.long_text_length();
-        let model_big = col.length <= 0 || col.length > limit;
+        let model_big = model_len <= 0 || model_len > limit;
         let db_big = db_col.length <= 0 || db_col.length > limit;
         let db_base = db_col
             .raw_type
@@ -2115,9 +2119,9 @@ impl Dal {
             return None;
         }
         // 放宽判定与 C# 一致：仅“模型明确长度 > 库明确长度”算放宽（`On` 档就会执行）；
-        // 其余（含 `0` = 不限的任一方向）归 `Full` 档，避免默认档误缩窄。
-        let widening = col.length > 0 && db_col.length > 0 && col.length > db_col.length;
-        Some((col.length, db_col.length, widening))
+        // 其余（含显式 Text 的任一方向）归 `Full` 档，避免默认档误缩窄。
+        let widening = model_len > 0 && db_col.length > 0 && model_len > db_col.length;
+        Some((model_len, db_col.length, widening))
     }
 
     /// 精度/小数位差异判定（基础类型相同、仅括号参数不同）。
@@ -2810,7 +2814,9 @@ fn is_generated_column_order_error(err: &Error) -> bool {
 /// 成因：模型里 `String` 列**没声明 Length** 时被当成 `longtext` → 索引 DDL 带 `(191)` 前缀；
 /// 而线上表是 C# 建的短 `varchar`（`String` 无 `[DataLength]` 时 XCode 默认短字符串），
 /// 前缀长度超过列定义长度 → `ERROR 1089 Incorrect prefix key`。
-fn is_prefix_key_too_long(err: &Error) -> bool {
+///
+/// `pub(crate)`：`meta.rs` 的在线库管理 DDL 也要复用它（别各写一套）。
+pub(crate) fn is_prefix_key_too_long(err: &Error) -> bool {
     matches!(err, Error::Db(msg) if msg.contains("ERROR 1089"))
 }
 
@@ -2818,7 +2824,7 @@ fn is_prefix_key_too_long(err: &Error) -> bool {
 ///
 /// 例：`... ON \`T\` (\`Mac\`(191))` → `... ON \`T\` (\`Mac\`)`；
 /// 多列索引里的每个 `(191)` 都会被去掉。没有任何 `(191)` 时原样返回（调用方据此判断不必重试）。
-fn strip_mysql_index_prefix(sql: &str) -> String {
+pub(crate) fn strip_mysql_index_prefix(sql: &str) -> String {
     let pat = format!("({})", crate::dialect::MYSQL_INDEX_PREFIX_CHARS);
     sql.replace(&pat, "")
 }
@@ -4522,6 +4528,29 @@ impl<'a> TableRef<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mysql_1089_prefix_fallback_only_touches_prefix() {
+        // 多列索引里每个 (191) 都去掉；没有前缀的原样返回（调用方据此不重试）
+        let sql = "CREATE UNIQUE INDEX `ix` ON `T` (`A`(191), `B`(191))";
+        assert_eq!(
+            strip_mysql_index_prefix(sql),
+            "CREATE UNIQUE INDEX `ix` ON `T` (`A`, `B`)"
+        );
+        let plain = "CREATE INDEX `i` ON `T` (`A`)";
+        assert_eq!(strip_mysql_index_prefix(plain), plain);
+
+        // 只认 1089；1064 语法错、1170 TEXT 无前缀都必须照常抛出
+        assert!(is_prefix_key_too_long(&Error::Db(
+            "ERROR 1089 Incorrect prefix key".into()
+        )));
+        assert!(!is_prefix_key_too_long(&Error::Db(
+            "ERROR 1064 You have an error in your SQL syntax".into()
+        )));
+        assert!(!is_prefix_key_too_long(&Error::Db(
+            "ERROR 1170 BLOB/TEXT column used in key specification without a key length".into()
+        )));
+    }
+
     const MODEL: &str = r#"<EntityModel><Tables><Table Name="Order" TableName="DH_Order" Description="订单">
       <Columns>
         <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
@@ -5116,9 +5145,14 @@ mod tests {
             dal.string_length_change(&col_meta(s, 20), &col_info("nvarchar(100)", s, 100)),
             Some((20, 100, false))
         );
-        // 模型不限长度（0）→ 缩窄
+        // 模型未声明长度（0）→ XCode 默认 50 → 相对 varchar(100) 是缩窄
         assert_eq!(
             dal.string_length_change(&col_meta(s, 0), &col_info("nvarchar(100)", s, 100)),
+            Some((50, 100, false))
+        );
+        // 显式 Text（-1）→ 不限长
+        assert_eq!(
+            dal.string_length_change(&col_meta(s, -1), &col_info("nvarchar(100)", s, 100)),
             Some((0, 100, false))
         );
         // 两侧都是大文本 → 长度无意义，忽略

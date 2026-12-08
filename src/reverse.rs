@@ -158,7 +158,7 @@ mod tests {
         <Column Name="F2" DataType="Double" />
         <Column Name="Amount" DataType="Decimal" Precision="18" Scale="4" />
         <Column Name="Title" DataType="String" Length="50" />
-        <Column Name="Body" DataType="String" />
+        <Column Name="Body" DataType="Text" />
         <Column Name="When" DataType="DateTime" />
         <Column Name="Data" DataType="Binary" Nullable="True" />
       </Columns>
@@ -231,7 +231,8 @@ mod tests {
             assert_eq!(col.identity, src.identity, "列 {} 自增", src.name);
             assert_eq!(col.nullable, src.nullable, "列 {} 可空", src.name);
             if src.data_type == DataType::String {
-                assert_eq!(col.length, src.length, "列 {} 长度", src.name);
+                // 反向只能读回**生效长度**：未声明(0)→50、显式 Text(-1)→库里的 0
+                assert_eq!(col.length, src.effective_length(), "列 {} 长度", src.name);
             }
         }
 

@@ -511,8 +511,8 @@ impl DatabaseKind {
                 DataType::Double => "real".into(),
                 DataType::Decimal => "decimal".into(),
                 DataType::String => {
-                    if col.length > 0 {
-                        format!("nvarchar({})", col.length)
+                    if col.effective_length() > 0 {
+                        format!("nvarchar({})", col.effective_length())
                     } else {
                         "text".into()
                     }
@@ -537,8 +537,8 @@ impl DatabaseKind {
                     format!("decimal({p},{s})")
                 }
                 DataType::String => {
-                    if col.length > 0 && col.length <= 16383 {
-                        format!("varchar({})", col.length)
+                    if col.effective_length() > 0 && col.effective_length() <= 16383 {
+                        format!("varchar({})", col.effective_length())
                     } else {
                         "longtext".into()
                     }
@@ -558,10 +558,10 @@ impl DatabaseKind {
                 DataType::Double => "float".into(),
                 DataType::Decimal => format!("decimal({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length <= 0 || col.length > 4000 {
+                    if col.effective_length() <= 0 || col.effective_length() > 4000 {
                         "nvarchar(max)".into()
                     } else {
-                        format!("nvarchar({})", col.length)
+                        format!("nvarchar({})", col.effective_length())
                     }
                 }
                 DataType::DateTime => datetime_spec_mssql(col.scale),
@@ -582,8 +582,8 @@ impl DatabaseKind {
                 DataType::Double => "double precision".into(),
                 DataType::Decimal => format!("numeric({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length > 0 {
-                        format!("varchar({})", col.length)
+                    if col.effective_length() > 0 {
+                        format!("varchar({})", col.effective_length())
                     } else {
                         "text".into()
                     }
@@ -603,10 +603,10 @@ impl DatabaseKind {
                 DataType::Double => "binary_double".into(),
                 DataType::Decimal => format!("number({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length <= 0 || col.length > 2000 {
+                    if col.effective_length() <= 0 || col.effective_length() > 2000 {
                         "clob".into()
                     } else {
-                        format!("varchar2({})", col.length)
+                        format!("varchar2({})", col.effective_length())
                     }
                 }
                 DataType::DateTime => "timestamp".into(),
@@ -623,8 +623,8 @@ impl DatabaseKind {
                 DataType::Double => "DOUBLE".into(),
                 DataType::Decimal => format!("DECIMAL({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length > 0 {
-                        format!("VARCHAR({})", col.length)
+                    if col.effective_length() > 0 {
+                        format!("VARCHAR({})", col.effective_length())
                     } else {
                         "TEXT".into()
                     }
@@ -643,8 +643,8 @@ impl DatabaseKind {
                 DataType::Double => "DOUBLE PRECISION".into(),
                 DataType::Decimal => format!("DECIMAL({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length > 0 && col.length <= 32767 {
-                        format!("VARCHAR({})", col.length)
+                    if col.effective_length() > 0 && col.effective_length() <= 32767 {
+                        format!("VARCHAR({})", col.effective_length())
                     } else {
                         "BLOB SUB_TYPE TEXT".into()
                     }
@@ -677,8 +677,8 @@ impl DatabaseKind {
                     format!("DECIMAL({},{})", col.precision.max(1), col.scale.max(0))
                 }
                 DataType::String => {
-                    if col.length > 0 && col.length <= 16374 {
-                        format!("VARCHAR({})", col.length)
+                    if col.effective_length() > 0 && col.effective_length() <= 16374 {
+                        format!("VARCHAR({})", col.effective_length())
                     } else {
                         "TEXT".into()
                     }
@@ -708,8 +708,8 @@ impl DatabaseKind {
                 DataType::Double => "DOUBLE".into(),
                 DataType::Decimal => format!("DECIMAL({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length > 0 && col.length <= 5000 {
-                        format!("NVARCHAR({})", col.length)
+                    if col.effective_length() > 0 && col.effective_length() <= 5000 {
+                        format!("NVARCHAR({})", col.effective_length())
                     } else {
                         "NCLOB".into()
                     }
@@ -747,10 +747,10 @@ impl DatabaseKind {
                 DataType::Double => "BINARY_DOUBLE".into(),
                 DataType::Decimal => format!("NUMBER({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length <= 0 || col.length > 4000 {
+                    if col.effective_length() <= 0 || col.effective_length() > 4000 {
                         "CLOB".into()
                     } else {
-                        format!("VARCHAR2({})", col.length)
+                        format!("VARCHAR2({})", col.effective_length())
                     }
                 }
                 DataType::DateTime => "TIMESTAMP".into(),
@@ -768,10 +768,10 @@ impl DatabaseKind {
                 DataType::Double => "DOUBLE".into(),
                 DataType::Decimal => format!("DEC({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length <= 0 || col.length > 8188 {
+                    if col.effective_length() <= 0 || col.effective_length() > 8188 {
                         "CLOB".into()
                     } else {
-                        format!("VARCHAR({})", col.length)
+                        format!("VARCHAR({})", col.effective_length())
                     }
                 }
                 DataType::DateTime => "DATETIME".into(),
@@ -789,8 +789,8 @@ impl DatabaseKind {
                 DataType::Double => "DOUBLE".into(),
                 DataType::Decimal => format!("DECIMAL({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length > 0 && col.length <= 4000 {
-                        format!("VARCHAR({})", col.length)
+                    if col.effective_length() > 0 && col.effective_length() <= 4000 {
+                        format!("VARCHAR({})", col.effective_length())
                     } else {
                         "LONGVARCHAR".into()
                     }
@@ -809,8 +809,8 @@ impl DatabaseKind {
                 DataType::Double => "DOUBLE".into(),
                 DataType::Decimal => format!("DECIMAL({},{})", col.precision, col.scale),
                 DataType::String => {
-                    if col.length > 0 && col.length <= 255 {
-                        format!("TEXT({})", col.length)
+                    if col.effective_length() > 0 && col.effective_length() <= 255 {
+                        format!("TEXT({})", col.effective_length())
                     } else {
                         "MEMO".into()
                     }
@@ -1559,7 +1559,7 @@ pub const MYSQL_INDEX_PREFIX_CHARS: i32 = 191;
 /// 需要前缀长度时为 `true`。
 fn mysql_needs_index_prefix(col: &ColumnMeta) -> bool {
     match col.data_type {
-        DataType::String => col.length <= 0 || col.length > 16383,
+        DataType::String => col.effective_length() <= 0 || col.effective_length() > 16383,
         DataType::Binary => true,
         DataType::Json => false,
         _ => false,
@@ -1848,7 +1848,7 @@ mod tests {
           <Columns>
             <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
             <Column Name="Code" DataType="String" Length="50" />
-            <Column Name="Title" DataType="String" />
+            <Column Name="Title" DataType="Text" />
             <Column Name="Amount" DataType="Decimal" Precision="18" Scale="4" />
             <Column Name="Ok" DataType="Boolean" />
             <Column Name="CreateTime" DataType="DateTime" />
@@ -2032,6 +2032,12 @@ mod tests {
         assert_eq!(DatabaseKind::Sqlite.field_type(title), "text");
         assert_eq!(DatabaseKind::MySql.field_type(code), "varchar(50)");
         assert_eq!(DatabaseKind::MySql.field_type(title), "longtext");
+        // String 未声明 Length → XCode 默认 50（与 C# 建表一致）
+        let mut undeclared = code.clone();
+        undeclared.length = 0;
+        assert_eq!(undeclared.effective_length(), 50);
+        assert_eq!(DatabaseKind::MySql.field_type(&undeclared), "varchar(50)");
+        assert_eq!(DatabaseKind::Sqlite.field_type(&undeclared), "nvarchar(50)");
         assert_eq!(DatabaseKind::SqlServer.field_type(title), "nvarchar(max)");
         assert_eq!(DatabaseKind::PostgreSql.field_type(title), "text");
 
@@ -2318,7 +2324,7 @@ mod tests {
             column_name: None,
             data_type: DataType::String,
             raw_type: None,
-            length: 0,
+            length: -1,
             precision: 0,
             scale: 0,
             identity: false,

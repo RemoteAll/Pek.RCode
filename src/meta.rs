@@ -548,12 +548,29 @@ impl Dal {
     }
 
     /// 执行单条 DDL（对齐 C# `ExecuteDDL` 的单语句路径）。
+    ///
+    /// **MySQL 1089 降级**：与 [`Dal::exec_ddl`] 同一口径——模型里 `String` 列没声明 `Length`
+    /// 时索引 DDL 带 `(191)` 前缀，而库里是 C# 建的短 varchar → 前缀比列长。
+    /// 在线库管理的 `create_index` / `alter_column` 等也走这里，不降级就会直接失败。
     fn execute_ddl(&self, sql: &str) -> Result<u64> {
         if sql.is_empty() {
             return Ok(0);
         }
         let mut session = self.open_session()?;
-        session.execute(sql, &[])
+        match session.execute(sql, &[]) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if self.kind() == DatabaseKind::MySql
+                    && crate::dal::is_prefix_key_too_long(&e)
+                {
+                    let fallback = crate::dal::strip_mysql_index_prefix(sql);
+                    if fallback != sql {
+                        return session.execute(&fallback, &[]);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     /// 文件型库的数据源路径（SQLite/DuckDB；非文件型或未配置时为 None）。

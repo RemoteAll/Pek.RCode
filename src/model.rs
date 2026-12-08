@@ -261,8 +261,8 @@ impl TableMeta {
         let mut candidates: Vec<String> = self
             .columns
             .iter()
-            .filter(|c| c.data_type == DataType::String && c.length > 0)
-            .map(|c| format!("{}({})", c.name, c.length))
+            .filter(|c| c.data_type == DataType::String && c.effective_length() > 0)
+            .map(|c| format!("{}({})", c.name, c.effective_length()))
             .collect();
         candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
         candidates.truncate(5);
@@ -384,7 +384,14 @@ pub struct ColumnMeta {
     pub data_type: DataType,
     /// 原始类型（`RawType`，反向工程时用于保持目标库字段类型）
     pub raw_type: Option<String>,
-    /// 长度（`Length`，0 表示不限）
+    /// 长度（`Length`）。语义（与 C# XCode 一致）：
+    /// - `> 0`：显式长度（`varchar(n)`）；
+    /// - `0`：**未声明** —— [`ColumnMeta::effective_length`] 会按 XCode 默认补成 `50`；
+    /// - `-1`：显式 `DataType="Text"`（不限长，建 `longtext`/`text`/`clob`，MySQL 索引需前缀）。
+    ///
+    /// 模型解析时 `String` 与 `Text` 都映射为 [`DataType::String`]，必须靠 `-1` 记住「显式 Text」，
+    /// 否则默认补 50 会把长文本列缩成 `varchar(50)`（写入超长直接失败）。
+    /// 建表 / 索引前缀 / 行大小估算一律用 [`ColumnMeta::effective_length`]，**不要直接读本字段**。
     pub length: i32,
     /// 精度（`Precision`）
     pub precision: i32,
@@ -423,21 +430,36 @@ pub struct ColumnMeta {
 }
 
 impl ColumnMeta {
+    /// XCode 语义下的**生效长度**（`String` 专用）：
+    /// - `> 0` → 该长度；
+    /// - `== 0`（模型没写 Length）→ **50**（XCode 生成实体时 `[DataObjectField(..., 50)]`，建 `varchar(50)`）；
+    /// - `< 0`（显式 `DataType="Text"`）→ **0**，表示不限长（建 `longtext`/`text`/`clob`）。
+    ///
+    /// 建表 / 索引前缀 / 行大小估算都只看这个方法，**不要直接读 `length`**：
+    /// 否则「模型没写 Length」会被当成 longtext，与 C# 建的 `varchar(50)` 不一致，
+    /// MySQL 上再建索引就必须加 `(191)` 前缀 → 遇上短列直接 `ERROR 1089`。
+    pub fn effective_length(&self) -> i32 {
+        if self.length > 0 {
+            self.length
+        } else if self.length < 0 {
+            0
+        } else {
+            50
+        }
+    }
+
     /// 该列在 MySQL 行内的估算字节数。
     ///
     /// - `varchar(n)`：`4n + 2`（utf8mb4 + 长度前缀）
-    /// - `Text`（无长度 String）：20（行内只存指针）
+    /// - `Text`（显式不限长 String）：20（行内只存指针）
     /// - `Json`：20（MySQL 的 JSON 列行内只存指针，实际内容在溢出页）
     /// - `Binary`：有长度按长度、无长度按 20
     /// - 其它固定宽度类型：按 8 字节粗略计（datetime/decimal 实际更小，留余量）
     pub fn mysql_row_bytes(&self) -> usize {
         match self.data_type {
             DataType::String => {
-                if self.length > 0 {
-                    (self.length as usize) * 4 + 2
-                } else {
-                    20
-                }
+                let n = self.effective_length();
+                if n > 0 { (n as usize) * 4 + 2 } else { 20 }
             }
             DataType::Json => 20,
             DataType::Binary => {
@@ -453,7 +475,7 @@ impl ColumnMeta {
 
     /// 是否“超宽 varchar”（规范要求改用 `Text`，避免整行超 MySQL 65535 字节）。
     pub fn is_wide_varchar(&self) -> bool {
-        self.data_type == DataType::String && self.length > MYSQL_SAFE_VARCHAR_CHARS
+        self.data_type == DataType::String && self.effective_length() > MYSQL_SAFE_VARCHAR_CHARS
     }
 }
 
@@ -627,7 +649,17 @@ impl EntityModel {
                 out.push_str("        <Column");
                 write_attr(&mut out, "Name", Some(&col.name));
                 write_attr(&mut out, "ColumnName", col.column_name.as_deref());
-                write_attr(&mut out, "DataType", Some(col.data_type.name()));
+                // `length = -1` 是显式 Text 的标记：反写时要还原成 `DataType="Text"`，
+                // 否则再解析会变成 `String` + 无 Length → 被默认成 50，长文本列被截断。
+                write_attr(
+                    &mut out,
+                    "DataType",
+                    Some(if col.data_type == DataType::String && col.length < 0 {
+                        "Text"
+                    } else {
+                        col.data_type.name()
+                    }),
+                );
                 write_attr(&mut out, "RawType", col.raw_type.as_deref());
                 if col.length > 0 {
                     write_attr(&mut out, "Length", Some(&col.length.to_string()));
@@ -808,12 +840,25 @@ fn parse_column(node: &Node, table_name: &str) -> Result<ColumnMeta> {
     let data_type = DataType::from_name(&type_text)
         .map_err(|e| Error::Model(format!("表 {table_name} 的列 {name}：{e}")))?;
 
+    // 显式 `Text` 与 `String` 都映射到 `.string`，但建表语义相反：
+    // `String` 未写 Length → XCode 默认 50（varchar）；`Text` → 不限长（longtext）。
+    // 用 `-1` 记住「显式 Text」，否则 effective_length 会把长文本列缩成 50。
+    let declared_len = attr_i32(node, "Length");
+    let is_text = type_text.trim().eq_ignore_ascii_case("text");
+    let length = if declared_len > 0 {
+        declared_len
+    } else if is_text {
+        -1
+    } else {
+        declared_len
+    };
+
     Ok(ColumnMeta {
         name,
         column_name: attr_string(node, "ColumnName"),
         data_type,
         raw_type: attr_string(node, "RawType"),
-        length: attr_i32(node, "Length"),
+        length,
         precision: attr_i32(node, "Precision"),
         scale: attr_i32(node, "Scale"),
         identity: attr_bool(node, "Identity"),
@@ -1006,8 +1051,11 @@ mod tests {
         );
         assert!(issues[0].contains("65535"), "应说明上限：{}", issues[0]);
 
-        // 改成 Text（不写 Length → MySQL LONGTEXT，行内只占指针）后通过
-        let fixed = wide.replace(" Length=\"16000\"", "");
+        // 改成显式 Text（`DataType="Text"` → MySQL LONGTEXT，行内只占指针）后通过
+        let fixed = wide.replace(
+            "DataType=\"String\" Length=\"16000\"",
+            "DataType=\"Text\"",
+        );
         let model = EntityModel::parse(&fixed).unwrap();
         assert!(model.mysql_row_size_issues().is_empty());
         let big = model.tables[0].column("Big").unwrap();
