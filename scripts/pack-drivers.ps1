@@ -78,6 +78,9 @@ foreach ($name in $Drivers) {
     $def = $defs[$name]
     if (-not $def) { Write-Host "!! unknown driver: $name (skip)"; continue }
     $features = $def.features
+    # shards.rs 的具名连接解析（Database.toml）无条件引用 crate::database（feature=database）；
+    # 驱动宿主不带该特性会在 --no-default-features 下编译失败，这里统一带上。
+    if (($features -split ',') -notcontains 'database') { $features = "$features,database" }
     $drvTriple = $triple
     if ($name -eq 'odbc') {
         # ODBC：驱动管理器运行时必须 dlopen 厂商驱动，而 musl 静态二进制的 dlopen 是桩函数

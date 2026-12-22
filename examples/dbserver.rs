@@ -129,8 +129,22 @@ fn main() {
         let dal = Arc::clone(&dal);
         let service = Arc::clone(&service);
         std::thread::spawn(move || {
-            if let Err(e) = handle(stream, &dal, &service) {
-                eprintln!("请求处理失败：{e}");
+            // 单个请求处理 panic 不能静默断连（调用方只会看到 `io: Peer disconnected`）：
+            // 捕获后尽量回一条 500，把 panic 文案带回给调用方与 stderr。
+            let mut fallback_stream = stream.try_clone().ok();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle(stream, &dal, &service)
+            }));
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("请求处理失败：{e}"),
+                Err(payload) => {
+                    let msg = panic_text(payload.as_ref());
+                    eprintln!("请求处理 panic：{msg}");
+                    if let Some(s) = fallback_stream.as_mut() {
+                        let _ = respond_error(s, 500, &format!("驱动宿主内部错误：{msg}"));
+                    }
+                }
             }
         });
     }
@@ -386,6 +400,17 @@ fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 从 `catch_unwind` 载荷提取可读 panic 文案。
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic".to_string()
+    }
 }
 
 /// 输出 JSON 应答。

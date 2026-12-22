@@ -156,8 +156,29 @@ impl MysqlSession {
     }
 }
 
+/// 安装 rustls 进程级默认 CryptoProvider（ring）。
+///
+/// `mysql` crate 的 `rustls` 特性内部用 `rustls::ClientConfig::builder()`（读进程默认提供者）。
+/// 依赖图里同时编入 `ring` 与 `aws-lc-rs` 时 Rustls 无法自动选择（"Could not automatically
+/// determine the process-level CryptoProvider"），TLS 首连会在驱动宿主线程 panic → 调用方看到
+/// `HTTP 请求失败：io: Peer disconnected`。这里在真正建连前显式安装 ring（与 dhrust net-tls 同提供者）。
+#[cfg(feature = "tls-rustls")]
+fn ensure_rustls_provider() {
+    use std::sync::Once;
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+#[cfg(not(feature = "tls-rustls"))]
+fn ensure_rustls_provider() {}
+
 /// 单次建连（按是否启用 TLS 组装选项）。
 fn connect_once(settings: &MysqlSettings, tls: bool) -> std::result::Result<Conn, mysql::Error> {
+    if tls {
+        ensure_rustls_provider();
+    }
     Conn::new(build_opts(settings, tls))
 }
 
@@ -824,6 +845,17 @@ mod tests {
         // 无效值报错
         let cs = ConnectionString::parse("Server=x;provider=mysql;SslMode=Bogus");
         assert!(parse_settings(&cs).is_err());
+    }
+
+    /// MySQL TLS 建连前必须能解析 rustls 默认提供者（否则内核 panic → 调用方只看到
+    /// `io: Peer disconnected`）。`ensure_rustls_provider` 需让 `ClientConfig::builder()` 可用。
+    #[cfg(feature = "tls-rustls")]
+    #[test]
+    fn rustls_default_provider_available_for_mysql_tls() {
+        ensure_rustls_provider();
+        let _cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
     }
 
     /// 客户端证书按后端特性区分：rustls 接受 PEM，native-tls 明确报错。
