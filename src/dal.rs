@@ -446,10 +446,15 @@ impl<F: BatchField> BatchRow for Vec<F> {
     }
 }
 
-/// 连接串 → 池配置（`PoolMinSize` / `PoolMaxSize` / `PoolIdleTime`，单位秒；缺省对齐 C#）。
+/// 连接串 → 池配置（`PoolMinSize` / `PoolMaxSize` / `PoolIdleTime` / `PoolMaxLifetime` /
+/// `ValidateAfterIdle` / `LeakDetectionThreshold`，单位秒；缺省对齐 C#）。
 ///
-/// 说明：`PoolMaxSize` 是**空闲上限**（不是并发上限）；`PoolIdleTime` 过小会让低频 IoT 服务
-/// 每次请求都重新建连（建连 ≈ 3~4 次往返），建议 300 秒以上。
+/// 说明：`PoolMaxSize` 是**连接总数上限（借出中 + 空闲）**，默认 [`crate::pool::DEFAULT_MAX_CONNECTIONS`]（64）；
+/// 早于 2026-12-24 只是「空闲上限」（活跃不限）——高并发突发会无限建连、每连接缓存最多 64 条
+/// 预处理语句，撞 MySQL `max_prepared_stmt_count`（ERROR 1461）。`0` = 不限制且不缓存空闲。
+/// `PoolMaxLifetime` 默认 1800 秒（到期丢弃重建）；`ValidateAfterIdle` 默认 1 秒（空闲超过则借出前 ping）；
+/// `LeakDetectionThreshold` 默认 60 秒（借出超过则 warn 告警，`0` = 关闭）。
+/// `PoolIdleTime` 过小会让低频 IoT 服务每次请求都重新建连（建连 ≈ 3~4 次往返），建议 300 秒以上。
 fn pool_options_from(conn: &ConnectionString) -> (PoolOptions, usize) {
     let mut options = PoolOptions::default();
     // 仅当连接串**显式**指定 `PoolMinSize` 时才预热（默认保持按需创建，不改变既有行为）
@@ -469,6 +474,23 @@ fn pool_options_from(conn: &ConnectionString) -> (PoolOptions, usize) {
         && let Ok(seconds) = value.trim().parse::<u64>()
     {
         options.idle_time = Duration::from_secs(seconds);
+    }
+    if let Some(value) = conn
+        .get("poolmaxlifetime")
+        .or(conn.get("connectionlifetime"))
+        && let Ok(seconds) = value.trim().parse::<u64>()
+    {
+        options.max_lifetime = Duration::from_secs(seconds);
+    }
+    if let Some(value) = conn.get("validateafteridle")
+        && let Ok(seconds) = value.trim().parse::<u64>()
+    {
+        options.validate_after_idle = Duration::from_secs(seconds);
+    }
+    if let Some(value) = conn.get("leakdetectionthreshold")
+        && let Ok(seconds) = value.trim().parse::<u64>()
+    {
+        options.leak_threshold = Duration::from_secs(seconds);
     }
     (options, prewarm)
 }

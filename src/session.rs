@@ -397,6 +397,15 @@ pub trait SqlSession: Send {
     /// 数据库类型。
     fn kind(&self) -> DatabaseKind;
 
+    /// 连接存活校验（默认无操作，视为存活）。
+    ///
+    /// 连接池在**空闲较久后借出前**调用（`PoolOptions::validate_after_idle`），
+    /// 失败就丢弃会话重建（不把错误抛给调用方）。MySQL 覆写为协议层 `COM_PING`
+    /// （一次往返，不消耗预处理语句配额）。
+    fn ping(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// 执行语句（INSERT/UPDATE/DELETE/DDL），返回受影响行数。
     fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64>;
 

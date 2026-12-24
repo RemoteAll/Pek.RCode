@@ -56,9 +56,16 @@ pub const COLUMN_CACHE_CAPACITY: usize = 128;
 
 /// 预编译语句缓存默认容量（连接串 `StatementCacheSize=` 可覆盖）。
 ///
-/// 物联网场景常见“几十张表 × 插入/查询/更新/删除”= 上百条同构 SQL，
-/// 默认 256 可覆盖；超出后 crate 按 LRU 淘汰（不影响正确性，仅多一次 prepare 往返）。
-pub const DEFAULT_STMT_CACHE_SIZE: usize = 256;
+/// 物联网场景常见「几十张表 × 插入/查询/更新/删除」= 上百条同构 SQL，
+/// 缓存它们可避免 LRU 淘汰后反复 prepare（每次多一次往返）。
+///
+/// 为什么是 64（2026-12-24 从 256 收敛）：MySQL `max_prepared_stmt_count` 默认 16382，
+/// 服务端语句配额按「连接数 × 每连接缓存」消耗；池上限 64 连接 × 64 条 = 4096，
+/// 留 4 倍余量给多服务共用同一个 MySQL 实例（旧值 64×256=16384 恰好顶到上限，
+/// 现场报 `ERROR 1461`）。
+///
+/// 默认 64 可覆盖；超出后 crate 按 LRU 淘汰（不影响正确性，仅多一次 prepare 往返）。
+pub const DEFAULT_STMT_CACHE_SIZE: usize = 64;
 
 impl MysqlSession {
     /// 根据 XCode 风格连接串打开连接。
@@ -298,11 +305,15 @@ struct MysqlSettings {
     charset: String,
     /// 连接超时
     connect_timeout: Option<Duration>,
+    /// 每次读超时（`ReadTimeout`，秒；`None` = 不设）
+    read_timeout: Option<Duration>,
+    /// 每次写超时（`WriteTimeout`，秒；`None` = 不设）
+    write_timeout: Option<Duration>,
     /// TLS 模式（None 表示明文）
     ssl_mode: Option<MysqlSslMode>,
     /// 根证书路径（SslCa/CertificateFile，PEM/DER）
     ssl_root_cert: Option<String>,
-    /// 预编译语句缓存容量（`StatementCacheSize`，默认 256）
+    /// 预编译语句缓存容量（`StatementCacheSize`，默认 64）
     stmt_cache_size: usize,
     /// 会话初始化命令（`InitCommand`，分号分隔；在 `SET NAMES` 之后按序执行）
     init_commands: Vec<String>,
@@ -404,7 +415,22 @@ fn parse_settings(cs: &ConnectionString) -> Result<MysqlSettings> {
         None => Some(Duration::from_secs(15)),
     };
 
-    // 预编译语句缓存容量（物联网多表场景默认 256，避免 LRU 淘汰导致额外 prepare 往返）
+    // 读写超时（秒；0 / 缺省 = 不设）：防网络黑洞/服务端僵死时连接无限期被占住（池子就会卡满）
+    let parse_timeout = |key: &str, header: &str| -> Result<Option<Duration>> {
+        match cs.get(key) {
+            Some(v) => {
+                let secs = v.trim().parse::<u64>().map_err(|e| {
+                    Error::Model(format!("无效的 {header} \"{v}\"：{e}"))
+                })?;
+                Ok((secs > 0).then(|| Duration::from_secs(secs)))
+            }
+            None => Ok(None),
+        }
+    };
+    let read_timeout = parse_timeout("readtimeout", "ReadTimeout")?;
+    let write_timeout = parse_timeout("writetimeout", "WriteTimeout")?;
+
+    // 预编译语句缓存容量（默认 64：池上限 64 × 64 = 4096，远离 max_prepared_stmt_count 16382）
     let stmt_cache_size = match cs.get("statementcachesize").or(cs.get("stmtcachesize")) {
         Some(v) => v
             .trim()
@@ -432,6 +458,8 @@ fn parse_settings(cs: &ConnectionString) -> Result<MysqlSettings> {
         database,
         charset,
         connect_timeout,
+        read_timeout,
+        write_timeout,
         ssl_mode,
         ssl_root_cert,
         stmt_cache_size,
@@ -468,6 +496,10 @@ fn build_opts(settings: &MysqlSettings, tls: bool) -> Opts {
     if let Some(timeout) = settings.connect_timeout {
         builder = builder.tcp_connect_timeout(Some(timeout));
     }
+    // 读写超时：不设时连接可能无限期挂住（网络黑洞化 / 服务端僵死），把池子名额占满
+    builder = builder
+        .read_timeout(settings.read_timeout)
+        .write_timeout(settings.write_timeout);
     if tls {
         #[cfg(any(feature = "tls-native", feature = "tls-rustls"))]
         {
@@ -639,13 +671,58 @@ fn mysql_to_dbvalue(value: Value, meta: &ValueMeta) -> DbValue {
 }
 
 /// 驱动错误 → 统一错误。
+///
+/// **区分两类**（连接池的坏连接判定依赖它，见 `pool::is_connection_level_error`）：
+/// - 业务 / 语句级错误（`MySqlError` 且不是连接类，如 1062 重复键、1461 预处理语句满）：
+///   只是本次语句失败，连接协议状态仍然健康 → `MySQL 错误：…`，归还后继续复用；
+/// - 连接级错误（IO / 驱动超时 / 协议失步 / 服务端 SQLSTATE class `08` 或连接类错误码，
+///   如 1040 Too many connections、1053 Server shutdown、1152/1158/1159 Aborted connection）：
+///   连接可能不干净或已断 → `MySQL 连接异常：…`，归还时据此关闭连接。
+///
+/// 2026-12-24 背景：旧实现不分类型，现场 1461（`max_prepared_stmt_count` 打满）时
+/// 每条出错连接被判坏丢弃 → 重开新连接重新 prepare → 继续撞 1461，形成连接风暴。
 fn map_err(e: mysql::Error) -> Error {
-    Error::Db(format!("MySQL 错误：{e}"))
+    if is_connection_error(&e) {
+        Error::Db(format!("MySQL 连接异常：{e}"))
+    } else {
+        Error::Db(format!("MySQL 错误：{e}"))
+    }
+}
+
+/// 该驱动错误是否属于「连接级」（连接可能已断或协议状态不干净 → 归还时必须关闭）。
+///
+/// 判定口径（基于类型而不是文本猜）：
+/// - `MySqlError`：SQLSTATE 以 `08` 开头（连接异常类），或错误码 1040（Too many connections）、
+///   1053（Server shutdown in progress）、1152 / 1158 / 1159（Aborted connection）、
+///   1927（Connection was killed）→ 连接级；其余（1062、1146、1461、1615 等）只算语句级；
+/// - `DriverError` 中的参数绑定类错误（`Params` / `MismatchedStmtParams` / `MixedParams` /
+///   `BulkExecute`）属于调用方传参问题，协议仍完好 → 不算连接级；
+/// - 其余（`IoError`、`CodecError`、超时、`PacketOutOfSync`、`UnexpectedPacket`、连接失败等）
+///   → 连接级。
+fn is_connection_error(e: &mysql::Error) -> bool {
+    match e {
+        mysql::Error::MySqlError(m) => {
+            m.state.starts_with("08")
+                || matches!(m.code, 1040 | 1053 | 1152 | 1158 | 1159 | 1927)
+        }
+        mysql::Error::DriverError(
+            mysql::DriverError::Params(_)
+            | mysql::DriverError::MismatchedStmtParams(..)
+            | mysql::DriverError::MixedParams
+            | mysql::DriverError::BulkExecute(_),
+        ) => false,
+        _ => true,
+    }
 }
 
 impl SqlSession for MysqlSession {
     fn kind(&self) -> DatabaseKind {
         DatabaseKind::MySql
+    }
+
+    /// 协议层存活校验：`COM_PING`（一次往返，不消耗预处理语句配额）。
+    fn ping(&mut self) -> Result<()> {
+        self.conn.ping().map_err(map_err)
     }
 
     fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64> {
@@ -807,6 +884,62 @@ mod tests {
         assert_eq!(s.port, 3306);
         assert_eq!(s.user, "root");
         assert_eq!(s.database, None);
+        assert_eq!(s.read_timeout, None, "缺省不设读超时");
+        assert_eq!(s.write_timeout, None, "缺省不设写超时");
+    }
+
+    /// 读写超时：秒级；`0` 与缺省同义（不设，避免给 mysql crate 传零值 Duration）。
+    #[test]
+    fn read_write_timeout_parsing() {
+        let cs = ConnectionString::parse(
+            "Server=x;provider=mysql;ReadTimeout=45;WriteTimeout=30",
+        );
+        let s = parse_settings(&cs).unwrap();
+        assert_eq!(s.read_timeout, Some(Duration::from_secs(45)));
+        assert_eq!(s.write_timeout, Some(Duration::from_secs(30)));
+
+        let cs = ConnectionString::parse("Server=x;provider=mysql;ReadTimeout=0");
+        assert_eq!(parse_settings(&cs).unwrap().read_timeout, None);
+
+        let cs = ConnectionString::parse("Server=x;provider=mysql;ReadTimeout=abc");
+        assert!(parse_settings(&cs).is_err(), "非法值应报错");
+    }
+
+    /// 错误分类：业务/语句级错误不丢连接；SQLSTATE 08 / 连接类错误码 / IO 错误走连接级。
+    #[test]
+    fn error_classification_separates_connection_and_business() {
+        let server_err = |code: u16, state: &str| {
+            mysql::Error::MySqlError(mysql::MySqlError {
+                code,
+                state: state.to_string(),
+                message: "x".to_string(),
+            })
+        };
+        let prefix = |e: Error| match e {
+            Error::Db(msg) => msg,
+            other => panic!("应为 Db 错误：{other:?}"),
+        };
+        // 业务 / 语句级：不丢连接
+        for e in [server_err(1062, "23000"), server_err(1461, "42000")] {
+            let msg = prefix(map_err(e));
+            assert!(msg.starts_with("MySQL 错误："), "应保持连接：{msg}");
+        }
+        // 服务端连接类：SQLSTATE 08 或连接类错误码 → 连接级
+        for e in [
+            server_err(1040, "08004"),
+            server_err(1053, "08S01"),
+            server_err(1159, "08S01"),
+        ] {
+            let msg = prefix(map_err(e));
+            assert!(msg.starts_with("MySQL 连接异常："), "应判连接级：{msg}");
+        }
+        // IO 错误 → 连接级
+        let e = mysql::Error::IoError(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "x",
+        ));
+        let msg = prefix(map_err(e));
+        assert!(msg.starts_with("MySQL 连接异常："), "IO 错误应判连接级：{msg}");
     }
 
     /// 表名比对必须跟服务器规则走：`lower_case_table_names = 0`（Linux 默认）上
