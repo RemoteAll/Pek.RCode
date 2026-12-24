@@ -4550,6 +4550,35 @@ impl<'a> TableRef<'a> {
         self.query_single(session, query)
     }
 
+    /// 分页查询 + 总数（“不满页免 COUNT”）。
+    ///
+    /// `query` 只提供要查的列与排序（过滤由 `filter` 传入，page/page_size 由本方法设置）；
+    /// 返回 `(本页结果集, 总数)`。
+    ///
+    /// **不满页免 COUNT**：本页没装满（且不是第 2+ 页的空页）时，offset 之前各页都是满的 →
+    /// 总数 = `(page-1)*page_size + 本页行数`，不用再扫一遍 `COUNT(*)`
+    /// （InnoDB 的 `COUNT(*)` 是索引全扫、不存行数）；满页 / 翻过尾页的空页仍走 `count`，总数精确。
+    pub fn query_page(
+        &self,
+        session: &mut dyn SqlSession,
+        query: Query,
+        filter: &Where,
+        page: usize,
+        page_size: usize,
+    ) -> Result<(RowSet, i64)> {
+        let page = page.max(1);
+        let page_size = page_size.max(1);
+        let query = query.filter(filter.clone()).page(page, page_size);
+        let rows = self.query(session, &query)?;
+        let got = rows.rows.len();
+        let total = if got < page_size && (page == 1 || got > 0) {
+            ((page - 1) * page_size + got) as i64
+        } else {
+            self.count(session, Some(filter))?
+        };
+        Ok((rows, total))
+    }
+
     /// 查询（**单表**实现）。
     pub(crate) fn query_single(
         &self,
@@ -4745,6 +4774,65 @@ mod tests {
             "MySQL 错误：MySqlError { ERROR 1146 (42S02): Table 'x' doesn't exist }".into()
         )));
         assert!(!is_idempotent_ddl_error(&Error::Model("x".into())));
+    }
+
+    /// `query_page`：不满页免 COUNT 仍得精确总数；满页 / 翻过尾页仍走 count。
+    #[test]
+    fn query_page_shortcuts_count_and_stays_exact() {
+        let dir = temp_dir("query-page");
+        let db = dir.join("test.db");
+        let conn = format!("Data Source={};Provider=SQLite", db.display());
+        let dal = Dal::open_with_model(&conn, EntityModel::parse(MODEL).unwrap()).unwrap();
+        dal.sync_schema().unwrap();
+        {
+            let mut session = dal.open_session().unwrap();
+            let table = dal.table("Order").unwrap();
+            let now = chrono::Local::now().naive_local();
+            for (i, code) in ["C1", "C2", "C3", "C4", "C5"].iter().enumerate() {
+                let status = if i < 3 { 1i32 } else { 2i32 };
+                table
+                    .insert(
+                        session.as_mut(),
+                        &[
+                            ("Code", (*code).into()),
+                            ("Status", status.into()),
+                            ("CreateTime", now.into()),
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut session = dal.open_session().unwrap();
+        let table = dal.table("Order").unwrap();
+        let filter = Where::new().eq("Status", 1);
+        let base = || Query::new().column("Code").order_by("Id", true);
+
+        // 第 1 页不满一页（3 条 < 10）→ 总数由 offset 推出
+        let (rows, total) = table
+            .query_page(session.as_mut(), base(), &filter, 1, 10)
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(rows.rows.len(), 3);
+        // Id 倒序（后插的 C3 在前）
+        assert_eq!(rows.rows[0].text("Code"), "C3");
+
+        // 满页（2 条 == page_size）→ 走 count
+        let (rows, total) = table
+            .query_page(session.as_mut(), base(), &filter, 1, 2)
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(rows.rows.len(), 2);
+
+        // 翻过尾页（第 3 页 0 行）→ 必须走 count，不能把总数错算成 offset=4
+        let (rows, total) = table
+            .query_page(session.as_mut(), base(), &filter, 3, 2)
+            .unwrap();
+        assert_eq!(total, 3, "翻过尾页仍得精确总数");
+        assert!(rows.rows.is_empty());
+
+        dal.clear_pool();
+        drop(dal);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

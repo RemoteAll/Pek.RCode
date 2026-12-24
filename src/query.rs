@@ -163,6 +163,31 @@ impl Where {
         self.and_raw(column, Op::In, list)
     }
 
+    /// `AND` 合并另一组条件（把 `other` 的条件全部接在后面）。
+    ///
+    /// 用于把「公共过滤（如租户）+ 每轮变化的过滤（如分块 `IN`）」拼成一个 `Where`，
+    /// 不必每处都重写一套相同的基础条件。
+    pub fn and(mut self, other: Where) -> Self {
+        self.conds.extend(other.conds);
+        self
+    }
+
+    /// 把一组值按 `chunk` 拆成多组 `列 IN (…)` 条件（每个元素是一个独立的 `Where`）。
+    ///
+    /// 用于 `IN` 值很多时逐块查询/更新（规避 SQL 变量上限 / 单语句过大）：
+    /// 每块直接给一个可直接 `.filter(w)` / `&w` 的 `Where`。
+    /// `chunk == 0` 按 500；`values` 为空返回空 `Vec`（调用方不得据此发空 `IN ()` 语句）。
+    pub fn in_chunks<T>(column: &str, values: &[T], chunk: usize) -> Vec<Where>
+    where
+        T: Clone + Into<DbValue>,
+    {
+        let chunk = if chunk == 0 { 500 } else { chunk };
+        values
+            .chunks(chunk)
+            .map(|c| Where::new().in_(column, c.to_vec()))
+            .collect()
+    }
+
     /// `列 NOT IN (值...)`
     pub fn not_in(
         self,
@@ -443,6 +468,31 @@ impl Query {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Where::and` 把另一组条件接在后面（公共过滤 + 每轮变化的过滤）；`in_chunks` 按块拆 IN。
+    #[test]
+    fn and_merges_conds_and_in_chunks_splits() {
+        let tenant = Where::new().eq("TenantId", 7);
+        let chunks = Where::in_chunks("Code", &["A".to_string(), "B".to_string(), "C".to_string()], 2);
+        assert_eq!(chunks.len(), 2, "3 个值按 2 个一块 → 2 块");
+
+        // 第一块：TenantId = 7 AND Code IN ('A','B')
+        let mut params = Vec::new();
+        let sql = tenant.clone().and(chunks[0].clone()).render(DatabaseKind::Sqlite, &mut params);
+        assert_eq!(sql, "(\"TenantId\" = ? AND \"Code\" IN (?, ?))");
+        assert_eq!(params.len(), 3);
+
+        let mut params = Vec::new();
+        let sql2 = tenant.and(chunks[1].clone()).render(DatabaseKind::Sqlite, &mut params);
+        assert_eq!(sql2, "(\"TenantId\" = ? AND \"Code\" IN (?))");
+        assert_eq!(params.len(), 2);
+
+        // 空值 → 空 Vec（调用方不得据此发空 IN 语句）；chunk=0 按 500
+        let none: Vec<Where> = Where::in_chunks("Code", &Vec::<String>::new(), 500);
+        assert!(none.is_empty());
+        let many: Vec<i32> = (0..501).collect();
+        assert_eq!(Where::in_chunks("Id", &many, 0).len(), 2, "chunk=0 按 500 分块");
+    }
 
     fn where_of() -> Where {
         Where::new()

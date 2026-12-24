@@ -359,6 +359,34 @@ impl DbRow {
     pub fn boolean_opt(&self, name: &str) -> Option<bool> {
         self.get_by_name(name)?.as_bool()
     }
+
+    /// 读 `Int32` 列（Null / 缺列 / 类型不符 → `0`）。
+    ///
+    /// 与 [`DbRow::i64`] 只差宽度：模型里 `DataType="Int32"` 的列用这个，
+    /// 免得每个项目各写一遍 `get_by_name(..).and_then(|v| v.as_i32()).unwrap_or(0)`。
+    pub fn i32(&self, name: &str) -> i32 {
+        self.get_by_name(name).and_then(|v| v.as_i32()).unwrap_or(0)
+    }
+
+    /// 读浮点列（Null / 缺列 / 类型不符 → `0.0`）。
+    pub fn f64(&self, name: &str) -> f64 {
+        self.get_by_name(name).and_then(|v| v.as_f64()).unwrap_or(0.0)
+    }
+
+    /// 读时间列为 `NaiveDateTime`（Null / 缺列 / 无法解析 → `None`）。
+    pub fn datetime(&self, name: &str) -> Option<chrono::NaiveDateTime> {
+        self.get_by_name(name).and_then(|v| v.as_datetime())
+    }
+
+    /// 读**任意类型**列 → 文本（`DbValue::to_text()`：数字/布尔/时间都会转成字符串；Null / 缺列 → 空串）。
+    ///
+    /// 与 [`DbRow::text`]（只认 `Text`，对数字/时间列返回空串）的区别：
+    /// 需要「什么列都按字符串展示」的调用方用这个（各业务项目此前各写一份 `v.to_text()`）。
+    pub fn text_any(&self, name: &str) -> String {
+        self.get_by_name(name)
+            .map(|v| v.to_text())
+            .unwrap_or_default()
+    }
 }
 
 /// 数据库会话：执行 SQL、管理事务。
@@ -523,6 +551,43 @@ mod tests {
         assert_eq!(row.text("Count"), "");
         assert_eq!(row.i64("Count"), 3);
         assert_eq!(row.i64("Missing"), 0);
+    }
+
+    /// 新增的四个便捷取值：i32 / f64 / datetime / text_any
+    /// （`text_any` 与 `text` 的口径差异是本组用例的重点：前者 `to_text()` 任何类型都转串）
+    #[test]
+    fn typed_getters_i32_f64_datetime_and_text_any() {
+        let dt = NaiveDateTime::parse_from_str("2026-12-24 08:30:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let row = row_of(&[
+            ("Id", DbValue::Int(7)),
+            ("Score", DbValue::Float(1.5)),
+            ("When", DbValue::DateTime(dt)),
+            ("Name", DbValue::Text("甲".into())),
+            ("Null", DbValue::Null),
+        ]);
+
+        assert_eq!(row.i32("Id"), 7);
+        assert_eq!(row.i32("Missing"), 0);
+        assert_eq!(row.i32("Null"), 0);
+
+        assert_eq!(row.f64("Score"), 1.5);
+        assert_eq!(row.f64("Missing"), 0.0);
+
+        assert_eq!(row.datetime("When"), Some(dt));
+        assert_eq!(row.datetime("Null"), None);
+        assert_eq!(row.datetime("Missing"), None);
+
+        // text：只认 Text；text_any：数字/时间也转串（对齐各业务仓原先 `v.to_text()` 的口径）
+        assert_eq!(row.text("Id"), "");
+        assert_eq!(row.text_any("Id"), "7");
+        assert_eq!(row.text_any("Name"), "甲");
+        assert!(
+            row.text_any("When").starts_with("2026-12-24 08:30:00"),
+            "text_any 必须把 DateTime 转成时间串：{:?}",
+            row.text_any("When")
+        );
+        assert_eq!(row.text_any("Null"), "");
+        assert_eq!(row.text_any("Missing"), "");
     }
 
     /// boolean：各库布尔形态都要认（SQLite 0/1、MySQL BIT/TINYINT、PostgreSQL true/false）
