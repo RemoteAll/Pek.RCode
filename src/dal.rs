@@ -6,7 +6,7 @@
 //! - 提供实体表的增删改查（与 `SqlSession` 组合使用，会话可复用可独立）
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::{
         Arc, OnceLock, RwLock,
@@ -312,6 +312,13 @@ pub struct Dal {
     rw_strategy: RwLock<ReadWriteStrategy>,
     /// 副本轮询计数器
     read_cursor: AtomicUsize,
+    /// 已按模型对齐过结构的**分表**（物理表名小写；`DeviceData_yyyyMMdd` 这种）。
+    ///
+    /// `sync_schema` 只遍历模型表（基表），按天分表不在模型表列表里 —— 模型新增列后
+    /// 旧版建出的分表永远缺列（2026-12-24 线上：重启后仍 `Unknown column 'TenantId'`）。
+    /// 对齐放在 `ensure_shard_table`：本进程首次见到该分表时按模型补列/对齐索引，
+    /// 之后靠本集合跳过（写入热路径每条都会调 `ensure_shard_table`，不能逐次查列）。
+    shard_aligned: RwLock<HashSet<String>>,
 }
 
 /// 只读连接上的会话包装：写操作直接报错、不发 SQL。
@@ -690,6 +697,7 @@ impl Dal {
             rw_needs_check: AtomicBool::new(false),
             rw_strategy: RwLock::new(ReadWriteStrategy::new()),
             read_cursor: AtomicUsize::new(0),
+            shard_aligned: RwLock::new(HashSet::new()),
         })
     }
 
@@ -1195,11 +1203,20 @@ impl Dal {
         f(dal, table, session.as_mut())
     }
 
-    /// 创建分表物理表（不存在时），结构照抄模型表（含索引，单表 DDL 与 `sync_schema` 一致）。
+    /// 确保分表物理表存在，并**与模型对齐结构**：缺表建表；已存在的分表按模型补齐缺失的列、
+    /// 对齐索引（单表 DDL 与 `sync_schema` 一致，同一个 [`Dal::sync_one_table`] 实现）。
     ///
-    /// 对齐 C# `EntitySession.CheckTable` → `dal.SetTables` 的"新表名自动建表"行为：
-    /// - 已存在 / 迁移档位为 `Off` / 只读档（`ReadOnly`）→ 返回 `false` 不做任何事；
-    /// - `On` / `Full` → 建表 + 建索引，返回 `true`。
+    /// 对齐 C# `EntitySession.CheckTable` → `dal.SetTables` 的"新表名自动建表"行为，并补一个
+    /// 缺口：**按天分表（`DeviceData_yyyyMMdd`）不在模型表里**，`sync_schema` 永远不会碰它们；
+    /// 模型新增列（如多租户的 `TenantId`）后，旧版建出的分表会一直缺列 → 写入直接报
+    /// `Unknown column`（2026-12-24 线上：升级重启后当天分表是旧版建的 → 数据全落 spool）。
+    ///
+    /// 迁移档位口径不变：
+    /// - `Off` / 只读档（`ReadOnly`）→ 返回 `false` 不做任何事；
+    /// - `On` / `Full` → 缺表建表（返回 `true`）；已存在则按模型对齐缺列/索引（返回 `false`）。
+    ///
+    /// 对齐只在**本进程首次见到该分表**时做一次（记入 `shard_aligned`）：写入热路径每条都会
+    /// 调本函数，逐次查列/索引太贵；分表被外部删掉后由 `table_exists` 兜底重新建。
     pub fn ensure_shard_table(&self, name: &str, table_name: &str) -> Result<bool> {
         let model = self
             .model
@@ -1223,41 +1240,35 @@ impl Dal {
             return Ok(false);
         }
 
-        let mut session = self.open_session()?;
-        if session.table_exists(table_name)? {
-            return Ok(false);
-        }
-
         // 克隆表元数据并替换物理表名（对应 C# `table.Clone()` + `TableName = name`）
         let mut cloned = table.clone();
         cloned.table_name = table_name.to_string();
 
-        for stmt in self.kind.create_table_sql(&cloned) {
-            self.log_sql(&stmt);
-            session.execute(&stmt, &[])?;
+        let key = table_name.to_ascii_lowercase();
+        let aligned = self
+            .shard_aligned
+            .read()
+            .map(|g| g.contains(&key))
+            .unwrap_or(false);
+        let mut session = self.open_session()?;
+        if aligned && session.table_exists(table_name)? {
+            return Ok(false);
         }
-        // **不要再单独循环建索引**：`create_table_sql` 返回的语句列表**已经包含**
-        // 该表的全部索引 DDL（见 `dialect::create_table_sql` 末尾的 `for idx in &table.indexes`）。
-        // 旧实现在这里又建了一遍，SQLite 下直接报
-        // `index ix_{分表}_xxx already exists`（索引名是库级唯一的），
-        // 导致「按天分表」永远建不起来（HlktechIoT 2026-10-31 实测）。
-        // 序列型自增（Oracle/DB2/Firebird/DuckDB）：补建 `SEQ_{表名}` 序列
-        if cloned.identity().is_some()
-            && matches!(
-                self.kind,
-                DatabaseKind::Oracle
-                    | DatabaseKind::Db2
-                    | DatabaseKind::Firebird
-                    | DatabaseKind::DuckDb
-            )
-        {
-            let mut report = SchemaReport {
-                mode,
-                ..Default::default()
-            };
-            self.ensure_identity_sequence(&mut *session, mode, &mut report, table_name)?;
-        }
-        Ok(true)
+        // 缺表 → 建表；已存在的分表（旧版建的不含新列 / 被外部删过重建）→ 按模型补齐缺列与索引。
+        // 两条路走同一实现（`sync_one_table`：建表 / 补列 / 索引对齐 / 序列），不再各写一份。
+        let mut report = SchemaReport {
+            mode,
+            ..Default::default()
+        };
+        self.sync_one_table(&mut *session, &cloned, mode, &mut report)?;
+        self.shard_aligned
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+        Ok(report
+            .created_tables
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(table_name)))
     }
 
     /// 按模型同步数据库结构（建表 / 补列 / 补索引 / 放宽列长度与精度；`Full` 档含修改与删除），
