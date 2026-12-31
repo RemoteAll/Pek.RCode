@@ -255,6 +255,104 @@ fn surreal_vector_and_fulltext_index() {
     cleanup(&dal, &["rcode_sr_doc"]);
 }
 
+/// **原生批量插入**（WS `insert` RPC，JSON 对象数组）：1200 行（3 批 × 400）值要原样读回。
+///
+/// 实测吞吐（`bench_surreal_insert.py`，8000 行）：文本 `INSERT … VALUES` ≈ 2000 行/秒；
+/// RPC `insert` 批 2000 行 ≈ 8784 行/秒（4.4×）。本用例守「值都对、行数都对」：
+/// decimal 12.5 / datetime / bool / 唯一索引（重复 Code 要报错）。
+#[test]
+fn surreal_native_bulk_insert_via_rpc() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if connection_string().is_none() {
+        eprintln!("未设置 RCODE_SURREAL，跳过 SurrealDB 驱动用例");
+        return;
+    }
+    let dal = open(MODEL);
+    cleanup(&dal, &["rcode_sr_item"]);
+    dal.sync_schema().unwrap();
+    let table = dal.table("SrTestItem").unwrap();
+    let mut session = dal.open_session().unwrap();
+
+    let when = chrono::NaiveDate::from_ymd_opt(2026, 12, 31)
+        .unwrap()
+        .and_hms_opt(10, 0, 0)
+        .unwrap();
+    let rows: Vec<Vec<(&str, DbValue)>> = (0..1200)
+        .map(|i| {
+            vec![
+                ("Code", DbValue::Text(format!("SR-BI-{i:04}"))),
+                ("Amount", DbValue::Decimal("12.5".parse().unwrap())),
+                ("CreateTime", DbValue::DateTime(when)),
+                ("Flag", DbValue::Bool(i % 2 == 0)),
+            ]
+        })
+        .collect();
+
+    // 驱动自述能走原生（WS 可用 + 值都可无损 JSON 化）
+    let probe: Vec<Vec<DbValue>> = vec![
+        vec![
+            DbValue::Text("x".into()),
+            DbValue::Decimal("12.5".parse().unwrap()),
+            DbValue::DateTime(when),
+            DbValue::Bool(true),
+        ],
+        vec![DbValue::Null, DbValue::Null, DbValue::Null, DbValue::Null],
+    ];
+    assert!(
+        session.can_insert_rows_native(&["Code", "Amount", "CreateTime", "Flag"], &probe),
+        "SurrealDB WS 路径应声明可走原生批量插入"
+    );
+
+    let affected = table.insert_batch(session.as_mut(), &rows, Some(400)).unwrap();
+    assert_eq!(affected, 1200, "三批共应写入 1200 行");
+
+    let counted = session
+        .query("SELECT count() FROM rcode_sr_item GROUP ALL", &[])
+        .unwrap();
+    assert_eq!(counted.len(), 1);
+    assert_eq!(
+        counted.rows[0]
+            .get_by_name("count")
+            .and_then(DbValue::as_i64)
+            .unwrap_or(-1),
+        1200,
+        "库里应真有 1200 行"
+    );
+
+    // 值要原样读回（decimal 精度、datetime、bool、Code）
+    let one = session
+        .query("SELECT * FROM rcode_sr_item WHERE Code = 'SR-BI-0007'", &[])
+        .unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(cell_text(&one, 0, "Amount"), "12.5");
+    assert!(
+        cell_text(&one, 0, "CreateTime").starts_with("2026-12-31"),
+        "时间应读回：{}",
+        cell_text(&one, 0, "CreateTime")
+    );
+    // 7 是奇数 → Flag=false（直接比值：`to_text()` 对布尔按 XCode 口径输出 1/0）
+    assert_eq!(
+        one.rows[0].get_by_name("Flag"),
+        Some(&DbValue::Bool(false)),
+        "布尔列应原样读回 false"
+    );
+
+    // 唯一索引仍生效：重复 Code 必须失败（不能因为走 RPC 就绕过约束）
+    let dup = vec![vec![
+        ("Code", DbValue::Text("SR-BI-0007".into())),
+        ("Amount", DbValue::Decimal("1".parse().unwrap())),
+        ("CreateTime", DbValue::DateTime(when)),
+        ("Flag", DbValue::Bool(true)),
+    ]];
+    assert!(
+        table.insert_batch(session.as_mut(), &dup, None).is_err(),
+        "重复 Code 应被唯一索引拒绝"
+    );
+
+    drop(session);
+    cleanup(&dal, &["rcode_sr_item"]);
+}
+
 /// **WebSocket `/rpc` 专属能力**：真交互事务（HTTP `/sql` 每个请求独立，做不到）。
 ///
 /// 守两件事：`begin → 写 → rollback` 后查不到；`begin → 写 → commit` 后查得到。

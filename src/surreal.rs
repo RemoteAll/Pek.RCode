@@ -124,17 +124,18 @@ impl SurrealSession {
 
     /// 发一组语句（不做 ensure、不内联参数）：**WS 优先**，WS 不可用/断开后回退 HTTP `/sql`。
     fn raw_statements(&self, sql: &str) -> Result<Vec<StmtResult>> {
-        if let Some(outcome) = self.ws_query(sql) {
-            return outcome;
+        if let Some(outcome) = self.ws_rpc("query", serde_json::json!([sql])) {
+            return outcome.map(parse_statements_value);
         }
         let text = self.post_sql(sql)?;
         parse_statements(&text)
     }
 
-    /// 走 WebSocket `/rpc` 的 `query`。
+    /// 在 WebSocket `/rpc` 上调一个方法（`query` / `insert` 等）。
     ///
-    /// 返回 `None` 表示「WS 不可用，调用方改用 HTTP」（没配 WS 目标，或握手/鉴权失败）。
-    fn ws_query(&self, sql: &str) -> Option<Result<Vec<StmtResult>>> {
+    /// 返回 `None` 表示「WS 不可用，调用方改用 HTTP」（没配 WS 目标，或握手/鉴权失败）；
+    /// 返回 `Some(Err)` 是服务端业务错误（如语法错、类型不符），不回退。
+    fn ws_rpc(&self, method: &str, params: Json) -> Option<Result<Json>> {
         let mut state = self.ws.lock().unwrap_or_else(|e| e.into_inner());
         if state.disabled {
             return None;
@@ -175,15 +176,15 @@ impl SurrealSession {
                 state.disabled = true;
                 return None;
             };
-            match conn.call("query", serde_json::json!([sql])) {
-                Ok(value) => return Some(Ok(parse_statements_value(value))),
+            match conn.call(method, params.clone()) {
+                Ok(value) => return Some(Ok(value)),
                 Err(WsFail::Server(err)) => return Some(Err(err)),
                 Err(WsFail::Connection(msg)) => {
                     state.conn = None;
                     if attempt == 1 {
                         // 重连一次仍断：本次请求回退 HTTP（下次再试 WS）
                         eprintln!(
-                            "SurrealDB WebSocket 调用失败，本次回退 HTTP /sql：{msg}（ns={} db={}）",
+                            "SurrealDB WebSocket 调用失败（method={method}），本次回退 HTTP /sql：{msg}（ns={} db={}）",
                             settings.namespace, settings.database
                         );
                         return None;
@@ -192,6 +193,15 @@ impl SurrealSession {
             }
         }
         None
+    }
+
+    /// WS 是否可用（配置了 WS 目标且未被禁用）——「原生能力」（批量插入/事务）的前置判定。
+    fn ws_enabled(&self) -> bool {
+        if self.settings.ws_target.is_none() {
+            return false;
+        }
+        let state = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+        !state.disabled
     }
 
     /// 在 WS 连接上跑一件事（事务控制用）；没连上返回 `Ok(())`（HTTP 路径下 begin/commit 是空操作）。
@@ -310,6 +320,69 @@ impl SurrealSession {
             None,
         )
     }
+}
+
+/// 该值能否**无损**表达成 JSON（走 WS `insert` RPC 的前提；实测 SCHEMAFULL 接受度见
+/// [`SurrealSession::can_insert_rows_native`] 的注释）。
+fn json_safe(value: &DbValue) -> bool {
+    match value {
+        DbValue::Null | DbValue::Bool(_) | DbValue::Int(_) | DbValue::Float(_) => true,
+        DbValue::Text(_) => true,
+        DbValue::DateTime(_) => true,
+        DbValue::Decimal(v) => decimal_lossless_f64(v).is_some(),
+        // 实测 bytes 列拒 base64 字符串 → 含二进制的批走 SQL 文本（`encoding::base64::decode(…)`）
+        DbValue::Blob(_) => false,
+    }
+}
+
+/// `Decimal` → `f64`，**仅当数值完全无损**（`0.10` 与 `0.1` 视为相等；超过 f64 精度返回 `None`）。
+fn decimal_lossless_f64(value: &rust_decimal::Decimal) -> Option<f64> {
+    let text = value.to_string();
+    let parsed: f64 = text.parse().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    let back: rust_decimal::Decimal = format!("{parsed}").parse().ok()?;
+    (back == *value).then_some(parsed)
+}
+
+/// `DbValue` → JSON（WS RPC 负载；`Null` 由调用方跳过，不写键）。
+///
+/// - 文本若形如向量字面量（`[1,0,0,0]`，驱动把向量列存成文本）→ 展开成 JSON 数组，
+///   否则 `array<float,N>` 列会因类型不符被拒（与 SQL 路径的 `surreal_vector_literal` 同口径）；
+/// - 时间 → ISO 8601 字符串（`2026-12-31T10:00:00.0000000Z`），实测可被 `datetime` 列接受；
+/// - 小数 → f64 数字（调用方已用 [`decimal_lossless_f64`] 保证无损）。
+fn dbvalue_to_json(value: &DbValue) -> Json {
+    match value {
+        DbValue::Null => Json::Null,
+        DbValue::Bool(v) => Json::Bool(*v),
+        DbValue::Int(v) => Json::from(*v),
+        DbValue::Float(v) => serde_json::Number::from_f64(*v)
+            .map_or(Json::Null, Json::Number),
+        DbValue::Decimal(v) => decimal_lossless_f64(v)
+            .and_then(serde_json::Number::from_f64)
+            .map_or(Json::Null, Json::Number),
+        DbValue::Text(v) => vector_text_to_json(v).unwrap_or_else(|| Json::String(v.clone())),
+        DbValue::DateTime(v) => {
+            let text = crate::value::format_datetime(v).replacen(' ', "T", 1);
+            Json::String(format!("{text}Z"))
+        }
+        DbValue::Blob(v) => Json::String(dhrust::sign::base64_encode(v)),
+    }
+}
+
+/// 文本若是向量字面量（`[1, 0, 0, 0]`，全是数字）→ JSON 数组。
+fn vector_text_to_json(text: &str) -> Option<Json> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    let parsed: Json = serde_json::from_str(trimmed).ok()?;
+    let items = parsed.as_array()?;
+    if items.is_empty() || !items.iter().all(Json::is_number) {
+        return None;
+    }
+    Some(parsed)
 }
 
 /// 是否 HTTP 401（令牌过期 / 无效）。
@@ -610,6 +683,49 @@ impl SqlSession for SurrealSession {
         self.ws_control("rollback")
     }
 
+    /// WS `insert` RPC 原生批量插入：该批值都能**无损**转 JSON 且 WS 可用时返回 `true`。
+    ///
+    /// 实测（SurrealDB 4.1.0-nightly，SCHEMAFULL 表）：
+    /// - `int` / `string` / `bool` / `float` / `datetime`（ISO 串）/ `array<float,N>`（JSON 数组）/ `decimal`（JSON 数字，仅当 f64 无损）都接受；
+    /// - **显式 `null` 会被拒**（`option<T>` 列写 `null` 报 `Couldn't coerce … found NULL`）→ `Null` 列**不写这个键**；
+    /// - `bytes` 列拒 base64 串 → `Blob` 一律回退 SQL 文本。
+    fn can_insert_rows_native(&self, columns: &[&str], rows: &[Vec<DbValue>]) -> bool {
+        !columns.is_empty() && self.ws_enabled() && rows.iter().all(|row| row.iter().all(json_safe))
+    }
+
+    /// WS `insert [table, [{…}, …]]`（JSON 对象数组，跳过 SurrealQL 文本解析）。
+    ///
+    /// 实测写入吞吐（`bench_surreal_insert.py`，8000 行，debug 版服务端）：
+    /// 文本 `INSERT … VALUES` ≈ 2000 行/秒；**RPC `insert` 批 2000 行 ≈ 8784 行/秒（4.4×）**。
+    fn insert_rows_native(
+        &mut self,
+        table: &str,
+        columns: &[&str],
+        rows: &[Vec<DbValue>],
+    ) -> Result<u64> {
+        self.ensure_scope()?;
+        let mut objects = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut map = serde_json::Map::new();
+            for (index, column) in columns.iter().enumerate() {
+                let value = row.get(index).unwrap_or(&DbValue::Null);
+                // Null 不写键：SurrealDB 的 option<T> 列拒显式 null（实测）
+                if value.is_null() {
+                    continue;
+                }
+                map.insert((*column).to_string(), dbvalue_to_json(value));
+            }
+            objects.push(Json::Object(map));
+        }
+        let Some(outcome) = self.ws_rpc("insert", serde_json::json!([table, objects])) else {
+            return Err(Error::Db(format!(
+                "SurrealDB 原生批量插入需要 WebSocket /rpc 连接（表 {table}）"
+            )));
+        };
+        let value = outcome?;
+        Ok(value.as_array().map_or(0, |items| items.len() as u64))
+    }
+
     fn last_identity(&mut self) -> Result<i64> {
         // SurrealDB 无「最近一次自增值」全局函数；自增列走 `insert_and_get_identity` 的回读路径
         Ok(0)
@@ -718,6 +834,39 @@ mod tests {
         let db: Json = serde_json::from_str(&bodies[2]).unwrap();
         assert_eq!(db["ns"], Json::String("app".into()));
         assert_eq!(db["db"], Json::String("main".into()));
+    }
+
+    #[test]
+    fn json_safe_rejects_blob_and_lossy_decimal() {
+        assert!(json_safe(&DbValue::Null));
+        assert!(json_safe(&DbValue::Int(7)));
+        assert!(json_safe(&DbValue::Text("x".into())));
+        // 0.10 与 0.1 数值相等 → f64 往返无损
+        assert!(json_safe(&DbValue::Decimal("0.10".parse().unwrap())));
+        assert!(json_safe(&DbValue::Decimal("12.5".parse().unwrap())));
+        // 18,4 精度：超过 f64 有效位数 → 不可无损 → 回退 SQL 文本
+        assert!(!json_safe(&DbValue::Decimal("12345678901234.5678".parse().unwrap())));
+        // bytes 列实测拒 base64 串 → Blob 不走原生
+        assert!(!json_safe(&DbValue::Blob(vec![1, 2, 3])));
+    }
+
+    #[test]
+    fn dbvalue_to_json_maps_vector_text_and_datetime() {
+        // 向量列存成文本 `[1, 0, 0, 0]` → 展开成 JSON 数组（否则 array<float,N> 列被拒）
+        let vector = dbvalue_to_json(&DbValue::Text("[1, 0, 0, 0]".into()));
+        assert_eq!(vector, serde_json::json!([1, 0, 0, 0]));
+        // 普通文本（含中括号但不是纯数字数组）保持字符串
+        let plain = dbvalue_to_json(&DbValue::Text("[a, b]".into()));
+        assert_eq!(plain, Json::String("[a, b]".into()));
+        // 时间 → ISO 8601 串（实测可被 SurrealDB 的 datetime 列接受）
+        let when = chrono::NaiveDate::from_ymd_opt(2026, 12, 31)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let json = dbvalue_to_json(&DbValue::DateTime(when));
+        let text = json.as_str().unwrap_or_default();
+        assert!(text.starts_with("2026-12-31T10:00:00"), "{text}");
+        assert!(text.ends_with('Z'), "{text}");
     }
 
     #[test]

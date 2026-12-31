@@ -791,6 +791,26 @@ impl SqlSession for PooledSession {
         result
     }
 
+    /// 原生批量插入能力判定透传（池化包装不能把它吞成默认 `false`，否则快路永远不生效）。
+    fn can_insert_rows_native(&self, columns: &[&str], rows: &[Vec<DbValue>]) -> bool {
+        self.inner
+            .as_ref()
+            .expect("池化会话不可用")
+            .can_insert_rows_native(columns, rows)
+    }
+
+    /// 原生批量插入透传（失败按连接/业务错误分类，交给 `note` 决定是否归还）。
+    fn insert_rows_native(
+        &mut self,
+        table: &str,
+        columns: &[&str],
+        rows: &[Vec<DbValue>],
+    ) -> Result<u64> {
+        let result = self.inner_mut().insert_rows_native(table, columns, rows);
+        self.note(&result);
+        result
+    }
+
     fn insert_and_get_identity(
         &mut self,
         sql: &str,

@@ -373,6 +373,16 @@ impl SqlSession for ReadOnlySession {
         self.inner.last_identity_of(table)
     }
 
+    /// 只读连接：原生批量插入也是写入 → 直接拒绝（与 [`Self::execute`] 一致）。
+    fn insert_rows_native(
+        &mut self,
+        _table: &str,
+        _columns: &[&str],
+        _rows: &[Vec<DbValue>],
+    ) -> Result<u64> {
+        Err(self.deny("批量写入"))
+    }
+
     fn table_exists(&mut self, table: &str) -> Result<bool> {
         self.inner.table_exists(table)
     }
@@ -3491,6 +3501,36 @@ impl<'a> TableRef<'a> {
         Ok(affected)
     }
 
+    /// 原生批量插入（可选快路）：先按列对齐取值，再问驱动「这批能不能走原生」。
+    ///
+    /// 返回 `Ok(Some(行数))` = 已全部写入；`Ok(None)` = 驱动不走原生，调用方沿用 SQL 文本路径。
+    /// 按整批一次性判定（不做「一部分原生一部分文本」的混合写），避免语义分叉。
+    fn try_native_insert<F: BatchField>(
+        &self,
+        session: &mut dyn SqlSession,
+        rows: &[&Vec<F>],
+        columns: &[&str],
+        per_statement: usize,
+    ) -> Result<Option<u64>> {
+        let mut payload: Vec<Vec<DbValue>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut values = Vec::with_capacity(columns.len());
+            for column in columns {
+                values.push(row.find_value(column).cloned().unwrap_or(DbValue::Null));
+            }
+            payload.push(values);
+        }
+        if !session.can_insert_rows_native(columns, &payload) {
+            return Ok(None);
+        }
+        let table = self.physical_name().to_string();
+        let mut affected = 0u64;
+        for chunk in payload.chunks(per_statement.max(1)) {
+            affected += session.insert_rows_native(&table, columns, chunk)?;
+        }
+        Ok(Some(affected))
+    }
+
     /// 多行写入执行（按参数上限与批大小分块；供各模式复用）。
     fn exec_multi_write<F: BatchField>(
         &self,
@@ -3519,6 +3559,14 @@ impl<'a> TableRef<'a> {
         } else {
             (max_params / columns.len()).clamp(1, batch)
         };
+        // 原生批量插入优先（驱动声明该批能走时）：SurrealDB 的 WS `insert` RPC 实测
+        // 写入吞吐是 `INSERT … VALUES` 文本的 4.4 倍（跳过 SurrealQL 文本解析）。
+        // 只在纯 Insert 且未指定 update_only 时走（Upsert/InsertIgnore/Replace 语义不同）。
+        if mode == BatchWriteMode::Insert && update_only.is_none() {
+            if let Some(affected) = self.try_native_insert(session, rows, columns, per_statement)? {
+                return Ok(affected);
+            }
+        }
         let mut affected = 0u64;
         // 列 → 行内位置：同一批的行来自同一套字段（列集与顺序一致），
         // 只需按首行算一次位置，后续行按位置取值（原来每行每列都要线性比较一遍列名）。

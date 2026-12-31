@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::dialect::DatabaseKind;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::value::DbValue;
 
 /// 查询结果集：列名 + 数据行。
@@ -429,6 +429,34 @@ pub trait SqlSession: Send {
         self.query(sql, &params)
     }
 
+    /// **该批值能否走原生批量插入**（可选优化；默认 `false` = 走 SQL 文本）。
+    ///
+    /// `rows` 已按 `columns` 对齐（每行长度 = `columns.len()`）。返回 `true` 时调用方
+    /// 改调 [`SqlSession::insert_rows_native`]；返回 `false` 时仍走原来的多行
+    /// `INSERT … VALUES` 文本路径（行为完全不变）。
+    ///
+    /// 现实用例：SurrealDB 的 WS `insert` RPC（JSON 对象数组，跳过 SurrealQL 文本解析）
+    /// 实测写入吞吐是 `INSERT … VALUES` 文本的 **4.4 倍**（见 `surreal.rs` 注释）。
+    fn can_insert_rows_native(&self, columns: &[&str], rows: &[Vec<DbValue>]) -> bool {
+        let _ = (columns, rows);
+        false
+    }
+
+    /// 原生批量插入（仅在 [`SqlSession::can_insert_rows_native`] 为真时调用）；返回写入行数。
+    ///
+    /// 默认实现报 [`Error::Unsupported`]（未覆写却声明「能走原生」属驱动缺陷）。
+    fn insert_rows_native(
+        &mut self,
+        table: &str,
+        columns: &[&str],
+        rows: &[Vec<DbValue>],
+    ) -> Result<u64> {
+        let _ = (table, columns, rows);
+        Err(Error::Unsupported(
+            "该驱动未实现原生批量插入".to_string(),
+        ))
+    }
+
     /// 执行 **DDL**（建表/改表/建索引/删索引等），返回受影响行数。
     ///
     /// 默认实现转调 [`SqlSession::execute`]（无参数）；需要区分协议层的驱动自行覆写：
@@ -441,7 +469,6 @@ pub trait SqlSession: Send {
 
     /// 开启事务。
     fn begin(&mut self) -> Result<()>;
-
     /// 提交事务。
     fn commit(&mut self) -> Result<()>;
 
