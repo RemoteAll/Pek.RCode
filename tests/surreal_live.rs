@@ -354,6 +354,128 @@ fn surreal_native_bulk_insert_via_rpc() {
     cleanup(&dal, &["rcode_sr_item"]);
 }
 
+/// SurrealDB 自增序列的 `BATCH` 调优：
+/// - 新建表用 `BATCH 1000`（实测 `BATCH 1` 每行 nextval 落盘，写入只有 1/7：2,488 → 17,593 行/秒）；
+/// - 老表（库里还是 `BATCH 1`）在 `sync_schema` 时**原地升级**，且**不重置计数器**
+///   （`OVERWRITE` 会把 nextval 打回 START → 必须 START = max(Id)+1，否则主键重复）。
+#[test]
+fn surreal_identity_sequence_batch_upgrade() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if connection_string().is_none() {
+        eprintln!("未设置 RCODE_SURREAL，跳过 SurrealDB 驱动用例");
+        return;
+    }
+    let dal = open(MODEL);
+    cleanup(&dal, &["rcode_sr_item"]);
+    let mut session = dal.open_session().unwrap();
+    let seq = "seq_rcode_sr_item_Id";
+    session
+        .execute(&format!("REMOVE SEQUENCE IF EXISTS {seq}"), &[])
+        .unwrap();
+
+    // 1) 新建表：序列应是 BATCH 1000
+    dal.sync_schema().unwrap();
+    let def = sequence_definition(&mut session, seq);
+    assert!(
+        def.contains("BATCH 1000"),
+        "新建表的自增序列应为 BATCH 1000，实得：{def}"
+    );
+
+    // 2) 模拟「老版本建的表」：把序列打回 BATCH 1 START 1，写 5 行拿到 Id 1..5
+    session
+        .execute(
+            &format!("DEFINE SEQUENCE OVERWRITE {seq} BATCH 1 START 1"),
+            &[],
+        )
+        .unwrap();
+    let table = dal.table("SrTestItem").unwrap();
+    let when = chrono::NaiveDate::from_ymd_opt(2026, 12, 31)
+        .unwrap()
+        .and_hms_opt(10, 0, 0)
+        .unwrap();
+    let rows: Vec<Vec<(&str, DbValue)>> = (0..5)
+        .map(|i| {
+            vec![
+                ("Code", DbValue::Text(format!("SR-SEQ-{i}"))),
+                ("Amount", DbValue::Decimal("1.5".parse().unwrap())),
+                ("CreateTime", DbValue::DateTime(when)),
+                ("Flag", DbValue::Bool(i % 2 == 0)),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        table.insert_batch(session.as_mut(), &rows, None).unwrap(),
+        5
+    );
+    assert_eq!(max_identity(&mut session), 5, "BATCH 1 下应拿到 Id 1..5");
+
+    // 3) 再 sync_schema：应把序列升级成 BATCH 1000，且 START = max(Id)+1 = 6（不是重置回 1）
+    dal.sync_schema().unwrap();
+    let def = sequence_definition(&mut session, seq);
+    assert!(
+        def.contains("BATCH 1000"),
+        "老表的 BATCH 1 序列应被就地升级为 BATCH 1000，实得：{def}"
+    );
+    assert!(
+        def.contains("START 6"),
+        "升级后的 START 应为 max(Id)+1 = 6（不重置计数器），实得：{def}"
+    );
+
+    // 4) 再写一行：Id 应是 6（若被重置成 1 这里会撞主键/断言失败）
+    let one: Vec<Vec<(&str, DbValue)>> = vec![vec![
+        ("Code", DbValue::Text("SR-SEQ-NEXT".into())),
+        ("Amount", DbValue::Decimal("1.5".parse().unwrap())),
+        ("CreateTime", DbValue::DateTime(when)),
+        ("Flag", DbValue::Bool(true)),
+    ]];
+    table.insert_batch(session.as_mut(), &one, None).unwrap();
+    assert_eq!(
+        max_identity(&mut session),
+        6,
+        "升级后新行 Id 应为 6（序列没被重置）"
+    );
+
+    // 5) 二次同步是幂等的：已是 BATCH 1000 → 定义不再变化、也不再重置
+    dal.sync_schema().unwrap();
+    let def_again = sequence_definition(&mut session, seq);
+    assert_eq!(def, def_again, "已是 BATCH 1000 的序列不应被再次改写");
+
+    drop(session);
+    cleanup(&dal, &["rcode_sr_item"]);
+    let mut session = dal.open_session().unwrap();
+    let _ = session.execute(&format!("REMOVE SEQUENCE IF EXISTS {seq}"), &[]);
+}
+
+/// 从 `INFO FOR DB` 的 `sequences` 段取某条序列的定义（形如 `DEFINE SEQUENCE … BATCH 1000 START 1`）。
+fn sequence_definition(session: &mut Box<dyn pek_rcode::SqlSession>, seq: &str) -> String {
+    let info = session.query("INFO FOR DB", &[]).unwrap();
+    let text = info
+        .first()
+        .and_then(|row| row.get_by_name("sequences"))
+        .map(|v| v.to_text())
+        .unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    parsed
+        .get(seq)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 表 `rcode_sr_item` 当前的 `max(Id)`（空表返回 0）。
+fn max_identity(session: &mut Box<dyn pek_rcode::SqlSession>) -> i64 {
+    session
+        .query(
+            "SELECT math::max(Id) AS m FROM rcode_sr_item GROUP ALL",
+            &[],
+        )
+        .unwrap()
+        .first()
+        .and_then(|row| row.get_by_name("m"))
+        .and_then(DbValue::as_i64)
+        .unwrap_or(0)
+}
+
 /// **WebSocket `/rpc` 专属能力**：真交互事务（HTTP `/sql` 每个请求独立，做不到）。
 ///
 /// 守两件事：`begin → 写 → rollback` 后查不到；`begin → 写 → commit` 后查得到。

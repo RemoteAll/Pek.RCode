@@ -1105,9 +1105,11 @@ impl DatabaseKind {
             );
             if col.identity {
                 let seq = surreal_identity_sequence(tname, cname);
+                // `BATCH 1` 实测只有 `BATCH 1000` 的 1/7 写入速度（见 [`SURREAL_SEQUENCE_BATCH`]）
                 out.push(format!(
-                    "DEFINE SEQUENCE IF NOT EXISTS {} BATCH 1 START 1",
-                    self.quote(&seq)
+                    "DEFINE SEQUENCE IF NOT EXISTS {} BATCH {} START 1",
+                    self.quote(&seq),
+                    SURREAL_SEQUENCE_BATCH
                 ));
                 stmt.push_str(&format!(" DEFAULT sequence::nextval('{seq}')"));
             } else if let Some(default) = column_default_sql(self, col) {
@@ -1826,6 +1828,15 @@ fn surreal_vector_type(col: &ColumnMeta) -> String {
 pub fn surreal_identity_sequence(table_name: &str, column_name: &str) -> String {
     format!("seq_{table_name}_{column_name}")
 }
+
+/// SurrealDB 自增序列的 `BATCH` 取值。
+///
+/// **实测（`bench_seq_tune.py`，release 4.1.0-nightly，2 万行 4 列，WS `/rpc` 内存引擎，批 500）**：
+/// BATCH 1 → 2,488 行/秒；100 → 15,969；**1000 → 17,593**；10000 → 17,341；无序列 → 26,356。
+///
+/// `BATCH 1` 每调一次 `nextval()` 就把计数器落一次盘 → 自增列的表写入只有 BATCH 1000 的 1/7。
+/// 取 1000：已到平台（10000 不再更快），重启后可能跳号的区间也就是 1000 个。
+pub const SURREAL_SEQUENCE_BATCH: usize = 1_000;
 
 /// 向量距离度量：模型写法（`Cosine`/`L2`/`Dot`/…）→ SurrealQL `DIST` 关键字。
 fn surreal_distance(metric: &str) -> String {

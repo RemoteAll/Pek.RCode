@@ -1863,6 +1863,12 @@ impl Dal {
                 self.exec_ddl(session, mode, report, &stmt)?;
             }
             report.created_tables.push(table_name.to_string());
+            // SurrealDB：表是新建的，但**序列可能是上一轮遗留的**（`REMOVE TABLE` 不删序列，
+            // `DEFINE SEQUENCE IF NOT EXISTS` 也不会改已有定义）→ 新建分支同样要检查 `BATCH 1` 并升级。
+            // 实测（2026-12-31）：漏了这一步，ORM 端到端写入仍只有 1.8k 行/秒（原因就是遗留的 BATCH 1 序列）。
+            if self.kind == DatabaseKind::SurrealDb && !mode.is_readonly() {
+                self.upgrade_surreal_sequence(session, table, mode, report)?;
+            }
             return Ok(());
         }
 
@@ -1910,6 +1916,82 @@ impl Dal {
         {
             self.ensure_identity_sequence(session, mode, report, table_name)?;
         }
+        // SurrealDB 自增序列提速：老表的序列若还是 `BATCH 1`（每次 nextval 落一次盘），
+        // 原地升级到 [`crate::dialect::SURREAL_SEQUENCE_BATCH`]（实测 2,488 → 17,593 行/秒）。
+        if self.kind == DatabaseKind::SurrealDb && !mode.is_readonly() {
+            self.upgrade_surreal_sequence(session, table, mode, report)?;
+        }
+        Ok(())
+    }
+
+    /// SurrealDB：把 `BATCH 1` 的自增序列**原地升级**到 [`crate::dialect::SURREAL_SEQUENCE_BATCH`]。
+    ///
+    /// 实测（`bench_seq_tune.py`，2 万行批 500）：`BATCH 1` 2,488 行/秒 → `BATCH 1000` 17,593（7.1×）。
+    ///
+    /// 安全约束：`DEFINE SEQUENCE OVERWRITE` **会把计数器重置回 START**（实测 nextval 返回 1、2、3
+    /// → 会造成主键重复）→ 覆盖前先用 `SELECT math::max(列)` 取当前最大 Id，`START` 设为 `max + 1`
+    /// （空表 = 1）。只在 `INFO FOR DB` 的 `sequences` 段确认该序列确实是 `BATCH 1` 时才动。
+    fn upgrade_surreal_sequence(
+        &self,
+        session: &mut dyn SqlSession,
+        table: &TableMeta,
+        mode: Migration,
+        report: &mut SchemaReport,
+    ) -> Result<()> {
+        let Some(identity) = table.identity() else {
+            return Ok(());
+        };
+        let tname = table.effective_table_name();
+        let cname = table.effective_column_name(identity);
+        let seq = crate::dialect::surreal_identity_sequence(tname, cname);
+
+        // `INFO FOR DB` → 只有 `sequences` 段是我们关心的（值是 JSON 文本：序列名 → DEFINE 语句）
+        let info = session.query("INFO FOR DB", &[])?;
+        let Some(text) = info
+            .first()
+            .and_then(|row| row.get_by_name("sequences"))
+            .map(DbValue::to_text)
+        else {
+            return Ok(());
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Ok(());
+        };
+        let Some(definition) = parsed.get(&seq).and_then(serde_json::Value::as_str) else {
+            return Ok(()); // 库里没有这个序列（不是自增表 / 还没建）→ 不动
+        };
+        if !surreal_sequence_batch_is_one(definition) {
+            return Ok(());
+        }
+
+        // 取当前最大 Id：空表 / 全空 → 0
+        let max_sql = format!(
+            "SELECT math::max({}) AS m FROM {} GROUP ALL",
+            self.kind.quote(cname),
+            self.kind.quote(tname)
+        );
+        let current = session
+            .query(&max_sql, &[])
+            .ok()
+            .and_then(|set| {
+                set.first()
+                    .and_then(|row| row.get_by_name("m"))
+                    .and_then(DbValue::as_i64)
+            })
+            .unwrap_or(0);
+        let start = current.max(0) + 1;
+        let ddl = format!(
+            "DEFINE SEQUENCE OVERWRITE {} BATCH {} START {start}",
+            self.kind.quote(&seq),
+            crate::dialect::SURREAL_SEQUENCE_BATCH
+        );
+        self.exec_ddl(session, mode, report, &ddl)?;
+        report.notes.push(format!(
+            "SurrealDB 序列 {seq} 由 BATCH 1 升级为 BATCH {}（START {start}）：\
+             BATCH 1 每次 nextval 落盘，自增写入只有 BATCH {} 的约 1/7",
+            crate::dialect::SURREAL_SEQUENCE_BATCH,
+            crate::dialect::SURREAL_SEQUENCE_BATCH
+        ));
         Ok(())
     }
 
@@ -2962,6 +3044,19 @@ fn is_generated_column_order_error(err: &Error) -> bool {
     matches!(err, Error::Db(msg) if msg.contains("ERROR 3107"))
 }
 
+/// SurrealDB 序列定义里是不是 `BATCH 1`（形如 `DEFINE SEQUENCE seq_x BATCH 1 START 1`）。
+///
+/// 只看 `BATCH` 后紧跟的那个数；没有 `BATCH` 关键字时按 SurrealDB 默认（=1）处理 → `true`。
+fn surreal_sequence_batch_is_one(definition: &str) -> bool {
+    let mut tokens = definition.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token.eq_ignore_ascii_case("BATCH") {
+            return tokens.next().map(|v| v == "1").unwrap_or(false);
+        }
+    }
+    true
+}
+
 /// MySQL 1089：整键前缀长度非法（典型：给 `varchar(50)` 列加了 `(191)` 前缀）。
 ///
 /// 成因：模型里 `String` 列**没声明 Length** 时被当成 `longtext` → 索引 DDL 带 `(191)` 前缀；
@@ -3547,9 +3642,16 @@ impl<'a> TableRef<'a> {
 
     /// 多连接并行原生批量插入（**仅 SurrealDB WS**）。
     ///
-    /// 实测（`bench_surreal_tx.py`，release 4.1.0-nightly，2 万行 4 列，RPC `insert` 批 2000）：
-    /// 1 连接 54,620 → 4 连接 **114,041** → 8 连接 **123,030 行/秒**（2.25×）。
-    /// （wodenbase 相反：写并发越高越掉，1 连接 285k → 8 连接 104k，所以这里只对 SurrealDB 开。）
+    /// 实测（2026-12-31，release 4.1.0-nightly，2 万行 4 列，WS `/rpc` 内存引擎）：**写并发能不能扩展
+    /// 取决于表是不是 SCHEMAFULL**——
+    /// - **SCHEMAFULL**（ORM `sync_schema` 建的就是这种，带字段定义 + 唯一索引 + 自增序列）：
+    ///   1 连接 16,956 → 2 连接 15,523 → 4 连接 12,551 → 8 连接 9,871 行/秒（**连越多越慢**）；
+    ///   ORM 端到端实测同向：串行 16,869 / 4 worker 17,675 / **8 worker 11,179**；
+    /// - **SCHEMALESS**：1 连接 71,358 → 2 连接 139,122 → 4 连接 253,088 → 8 连接 363,816（一路扩展）。
+    ///
+    /// 所以 worker 上限压回 **4**（SCHEMAFULL 下与串行持平/略好，8 则明显倒退）；不设 1 是为了
+    /// 手建的 SCHEMALESS 表还能吃到并行的 5 倍提速。
+    /// （wodenbase 相反：写并发越高越掉，1 连接 288k → 2 连接 257k → 4 连接 177k，所以这里只对 SurrealDB 开。）
     ///
     /// 启用条件（任一不满足即返回 `Ok(None)` 走串行）：
     /// - 方言是 SurrealDB 且连接池开着；
@@ -3564,7 +3666,9 @@ impl<'a> TableRef<'a> {
         columns: &[&str],
         per_statement: usize,
     ) -> Result<Option<u64>> {
-        /// 并行 worker 上限（4 连接已拿到 8 连接 93% 的吞吐，再多只是多占连接）。
+        /// 并行 worker 上限：4。SCHEMAFULL 表上写并发**不扩展**（1→8 连接：16,956→9,871 行/秒），
+        /// 8 个 worker 实测比串行掉 34%；4 个与串行持平（ORM 端到端 17,675 vs 16,869）。
+        /// 手建 SCHEMALESS 表才吃扩展（8 连接 363,816 行/秒）→ 保留并行但不往上调。
         const PARALLEL_INSERT_WORKERS: usize = 4;
 
         if self.dal.kind != DatabaseKind::SurrealDb
@@ -3672,11 +3776,9 @@ impl<'a> TableRef<'a> {
         } else {
             (max_params / columns.len()).clamp(1, batch)
         };
-        // 原生批量插入优先（驱动声明该批能走时）：SurrealDB 的 WS `insert` RPC 实测
-        // 写入吞吐是 `INSERT … VALUES` 文本的 4.4 倍（跳过 SurrealQL 文本解析）。
         // 原生批量插入优先（驱动声明该批能走时）：SurrealDB 的 WS `insert` RPC 实测写入吞吐是
         // `INSERT … VALUES` 文本的 4.4 倍（跳过 SurrealQL 文本解析）；多块时先试**多连接并行**
-        // （实测 1 连接 54.6k → 4 连接 114k → 8 连接 123k 行/秒）。
+        // （SCHEMALESS 表实测 1→8 连接 71k→364k；SCHEMAFULL 表反而随连接数下降，故 worker 上限 4）。
         // 外层在事务里 / 池没空位 / 单块 → 自动退回串行。
         // 只在纯 Insert 且未指定 update_only 时走（Upsert/InsertIgnore/Replace 语义不同）。
         if mode == BatchWriteMode::Insert && update_only.is_none() {
