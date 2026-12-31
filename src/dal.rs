@@ -3545,6 +3545,105 @@ impl<'a> TableRef<'a> {
         Ok(Some(affected))
     }
 
+    /// 多连接并行原生批量插入（**仅 SurrealDB WS**）。
+    ///
+    /// 实测（`bench_surreal_tx.py`，release 4.1.0-nightly，2 万行 4 列，RPC `insert` 批 2000）：
+    /// 1 连接 54,620 → 4 连接 **114,041** → 8 连接 **123,030 行/秒**（2.25×）。
+    /// （wodenbase 相反：写并发越高越掉，1 连接 285k → 8 连接 104k，所以这里只对 SurrealDB 开。）
+    ///
+    /// 启用条件（任一不满足即返回 `Ok(None)` 走串行）：
+    /// - 方言是 SurrealDB 且连接池开着；
+    /// - **外层不在事务里**（`session.in_transaction()`）—— 多连接没法保持单事务语义；
+    /// - 至少有多于一个分块可切；
+    /// - 驱动声明该批值能无损走原生（`can_insert_rows_native`）；
+    /// - 连接池还有空位（`pool_stats().max - live`），worker 数按其收紧，最多 [`PARALLEL_INSERT_WORKERS`]。
+    fn try_parallel_native_insert<F: BatchField>(
+        &self,
+        session: &mut dyn SqlSession,
+        rows: &[&Vec<F>],
+        columns: &[&str],
+        per_statement: usize,
+    ) -> Result<Option<u64>> {
+        /// 并行 worker 上限（4 连接已拿到 8 连接 93% 的吞吐，再多只是多占连接）。
+        const PARALLEL_INSERT_WORKERS: usize = 4;
+
+        if self.dal.kind != DatabaseKind::SurrealDb
+            || session.in_transaction()
+            || !self.dal.pooling_enabled()
+        {
+            return Ok(None);
+        }
+        let per_statement = per_statement.max(1);
+        if rows.len() <= per_statement {
+            return Ok(None); // 单块，没什么可并行的
+        }
+        let mut payload: Vec<Vec<DbValue>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut values = Vec::with_capacity(columns.len());
+            for column in columns {
+                values.push(row.find_value(column).cloned().unwrap_or(DbValue::Null));
+            }
+            payload.push(values);
+        }
+        if !session.can_insert_rows_native(columns, &payload) {
+            return Ok(None);
+        }
+        // 按池剩余容量收紧 worker 数（池满时 checkout 会等 10s → 必须自己先挡住）
+        let stats = self.dal.pool_stats();
+        let room = if stats.max == 0 {
+            PARALLEL_INSERT_WORKERS
+        } else {
+            stats.max.saturating_sub(stats.live)
+        };
+        let workers = PARALLEL_INSERT_WORKERS.min(room);
+        if workers < 2 {
+            return Ok(None);
+        }
+
+        let table = self.physical_name().to_string();
+        let columns_owned: Vec<String> = columns.iter().map(|c| (*c).to_string()).collect();
+        let part_len = payload.len().div_ceil(workers);
+        let dal = &self.dal;
+        let mut total = 0u64;
+        let mut first_error: Option<Error> = None;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for part in payload.chunks(part_len) {
+                let table = table.as_str();
+                let columns_owned = &columns_owned;
+                handles.push(scope.spawn(move || -> Result<u64> {
+                    // 从连接池额外借一条连接（池容量已在上面按 stats 收紧）
+                    let mut extra = dal.open_session()?;
+                    let cols: Vec<&str> = columns_owned.iter().map(String::as_str).collect();
+                    let mut written = 0u64;
+                    for chunk in part.chunks(per_statement) {
+                        written += extra.insert_rows_native(table, &cols, chunk)?;
+                    }
+                    Ok(written)
+                }));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(n)) => total += n,
+                    Ok(Err(err)) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        if first_error.is_none() {
+                            first_error = Some(Error::Db("并行批量写：工作线程 panic".into()));
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(Some(total))
+    }
+
     /// 多行写入执行（按参数上限与批大小分块；供各模式复用）。
     fn exec_multi_write<F: BatchField>(
         &self,
@@ -3575,8 +3674,17 @@ impl<'a> TableRef<'a> {
         };
         // 原生批量插入优先（驱动声明该批能走时）：SurrealDB 的 WS `insert` RPC 实测
         // 写入吞吐是 `INSERT … VALUES` 文本的 4.4 倍（跳过 SurrealQL 文本解析）。
+        // 原生批量插入优先（驱动声明该批能走时）：SurrealDB 的 WS `insert` RPC 实测写入吞吐是
+        // `INSERT … VALUES` 文本的 4.4 倍（跳过 SurrealQL 文本解析）；多块时先试**多连接并行**
+        // （实测 1 连接 54.6k → 4 连接 114k → 8 连接 123k 行/秒）。
+        // 外层在事务里 / 池没空位 / 单块 → 自动退回串行。
         // 只在纯 Insert 且未指定 update_only 时走（Upsert/InsertIgnore/Replace 语义不同）。
         if mode == BatchWriteMode::Insert && update_only.is_none() {
+            if let Some(affected) =
+                self.try_parallel_native_insert(session, rows, columns, per_statement)?
+            {
+                return Ok(affected);
+            }
             if let Some(affected) = self.try_native_insert(session, rows, columns, per_statement)? {
                 return Ok(affected);
             }

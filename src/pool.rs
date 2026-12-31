@@ -791,6 +791,11 @@ impl SqlSession for PooledSession {
         result
     }
 
+    /// 当前是否在显式事务中（由 `begin`/`commit`/`rollback` 维护）——并行批量写靠它判定能不能额外借连接。
+    fn in_transaction(&self) -> bool {
+        self.in_tx
+    }
+
     /// 原生批量插入能力判定透传（池化包装不能把它吞成默认 `false`，否则快路永远不生效）。
     fn can_insert_rows_native(&self, columns: &[&str], rows: &[Vec<DbValue>]) -> bool {
         self.inner

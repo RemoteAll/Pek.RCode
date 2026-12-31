@@ -53,6 +53,8 @@ pub struct SurrealSession {
     auth: Mutex<AuthState>,
     /// WebSocket `/rpc` 连接状态（默认传输）。
     ws: Mutex<WsState>,
+    /// 是否在显式事务中（`begin` / `commit` / `rollback` 维护）——并行批量写靠它判定。
+    in_tx: AtomicBool,
 }
 
 /// WebSocket 状态：未建连 → 首次调用时建；断连自动重连一次；握手/鉴权失败则永久回退 HTTP。
@@ -99,6 +101,7 @@ impl SurrealSession {
             ensured: AtomicBool::new(false),
             auth: Mutex::new(AuthState::default()),
             ws: Mutex::new(WsState::default()),
+            in_tx: AtomicBool::new(false),
         })
     }
 
@@ -219,7 +222,11 @@ impl SurrealSession {
             _ => conn.rollback(),
         };
         match outcome {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // 维护事务标记（`in_transaction()` 供并行批量写判定）
+                self.in_tx.store(action == "begin", Ordering::Release);
+                Ok(())
+            }
             Err(WsFail::Server(err)) => Err(err),
             Err(WsFail::Connection(msg)) => {
                 // 连接断了：丢掉连接（事务随之作废），报错给调用方
@@ -681,6 +688,11 @@ impl SqlSession for SurrealSession {
 
     fn rollback(&mut self) -> Result<()> {
         self.ws_control("rollback")
+    }
+
+    /// 是否在显式事务中（HTTP 路径下 `begin` 是空操作，但标记仍会置位 → 并行批量写会放弃）。
+    fn in_transaction(&self) -> bool {
+        self.in_tx.load(Ordering::Acquire)
     }
 
     /// WS `insert` RPC 原生批量插入：该批值都能**无损**转 JSON 且 WS 可用时返回 `true`。

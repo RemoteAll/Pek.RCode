@@ -303,8 +303,9 @@ fn surreal_native_bulk_insert_via_rpc() {
         "SurrealDB WS 路径应声明可走原生批量插入"
     );
 
-    let affected = table.insert_batch(session.as_mut(), &rows, Some(400)).unwrap();
-    assert_eq!(affected, 1200, "三批共应写入 1200 行");
+    // 1200 行 / 批 300 = 4 块 → 走**多连接并行**原生批量插入路径（见 dal.rs 的 try_parallel_native_insert）
+    let affected = table.insert_batch(session.as_mut(), &rows, Some(300)).unwrap();
+    assert_eq!(affected, 1200, "四批共应写入 1200 行");
 
     let counted = session
         .query("SELECT count() FROM rcode_sr_item GROUP ALL", &[])
@@ -407,6 +408,50 @@ fn surreal_websocket_transaction_commit_and_rollback() {
         .unwrap();
     assert_eq!(after_commit.len(), 1, "提交后应查得到记录");
 
+    // 事务内批量写必须**退回串行**（多连接没法保持一致的单事务语义），且结果正确：
+    // 600 行 / 批 300 = 2 块（不在事务里就会走多连接并行），事务内应逐块走同一条连接，回滚后不残留。
+    cleanup(&dal, &["rcode_sr_item"]);
+    dal.sync_schema().unwrap();
+    let table = dal.table("SrTestItem").unwrap();
+    let rows: Vec<Vec<(&str, DbValue)>> = (0..600)
+        .map(|i| {
+            vec![
+                ("Code", DbValue::Text(format!("SR-TX-{i:04}"))),
+                ("Amount", DbValue::Decimal("1.25".parse().unwrap())),
+                ("CreateTime", DbValue::Null),
+                ("Flag", DbValue::Bool(true)),
+            ]
+        })
+        .collect();
+    session.begin().unwrap();
+    assert!(
+        session.in_transaction(),
+        "begin 后 in_transaction() 必须为 true（多连接并行靠它退回串行）"
+    );
+    let affected = table
+        .insert_batch(session.as_mut(), &rows, Some(300))
+        .unwrap();
+    assert_eq!(affected, 600, "事务内两批共应写入 600 行");
+    session.rollback().unwrap();
+    assert!(
+        !session.in_transaction(),
+        "rollback 后 in_transaction() 必须复位为 false，否则后续批量写永远串行"
+    );
+    let leftover = session
+        .query("SELECT count() FROM rcode_sr_item GROUP ALL", &[])
+        .unwrap();
+    // 注：SurrealDB 对空表 `count() … GROUP ALL` 仍会给出 1 行（count=0），故比数值不比行数
+    let leftover_count = leftover
+        .rows
+        .first()
+        .and_then(|r| r.get_by_name("count"))
+        .and_then(DbValue::as_i64)
+        .unwrap_or(0);
+    assert_eq!(
+        leftover_count, 0,
+        "事务内批量写回滚后不应残留记录：{leftover:?}"
+    );
+
     drop(session);
-    cleanup(&dal, &["rcode_sr_tx"]);
+    cleanup(&dal, &["rcode_sr_tx", "rcode_sr_item"]);
 }

@@ -429,6 +429,13 @@ pub trait SqlSession: Send {
         self.query(sql, &params)
     }
 
+    /// 当前会话是否处在显式事务中（默认 `false`）。
+    ///
+    /// 用途：多连接并行批量写只在「不在事务里」时启用（多连接无法保持单事务语义）。
+    fn in_transaction(&self) -> bool {
+        false
+    }
+
     /// **该批值能否走原生批量插入**（可选优化；默认 `false` = 走 SQL 文本）。
     ///
     /// `rows` 已按 `columns` 对齐（每行长度 = `columns.len()`）。返回 `true` 时调用方
