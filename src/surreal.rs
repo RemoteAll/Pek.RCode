@@ -1,0 +1,485 @@
+//! SurrealDB 驱动：SurrealQL 原生（HTTP `POST /sql`）。
+//!
+//! SurrealDB 不是 MySQL 协议库：它的原生语言是 SurrealQL（多模型：文档 / 图 / 向量 / 全文）。
+//! 本驱动直接把 ORM 生成的语句当 **SurrealQL** 发送（不是 SQL 子集翻译）：
+//!
+//! - 连接：`http://host:port/sql`，请求头 `surreal-ns` / `surreal-db`，Basic 认证（默认 root/root）；
+//!   `GET /version` 返回形如 `surrealdb-4.1.0-nightly-...` 的版本串；
+//! - 参数：HTTP 接口没有绑定参数协议 → [`crate::http::inline_params`] 内联为 SurrealQL 字面量
+//!   （`LiteralStyle::Surreal`，值全部来自 `DbValue` 并严格转义）；
+//! - 响应：`[{"status":"OK|ERR","time":"…","result":…}]`（按语句逐条）；`ERR` 时 `result` 为错误文本；
+//! - 行：每条记录是一个 JSON 对象（带 `id` record id），列名取各行 key 的并集（按首次出现顺序）；
+//! - 自增主键：SurrealDB 没有 MySQL 式自增；建表时自增列用
+//!   `DEFINE SEQUENCE` + 字段 `DEFAULT sequence::nextval('seq_…')`，
+//!   `INSERT` 返回被插入的记录 → [`SqlSession::insert_and_get_identity`] 从返回记录里回读 `Id`；
+//! - 事务：HTTP `/sql` 每个请求独立执行；`begin/commit/rollback` 为占位（无跨请求事务）。
+//!   需要真事务时请把 `BEGIN TRANSACTION; …; COMMIT TRANSACTION;` 放进同一个请求（`Session::query`）。
+//!
+//! 线程模型：同步阻塞（`ureq`），与其它 HTTP 型驱动（ClickHouse / TDengine / InfluxDB）一致。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::Value as Json;
+
+use crate::dal::ConnectionString;
+use crate::dialect::DatabaseKind;
+use crate::error::{Error, Result};
+use crate::http::{LiteralStyle, get_text, inline_params, post_text_headers};
+use crate::session::{RowSet, SqlSession};
+use crate::value::DbValue;
+
+/// SurrealDB 会话（HTTP，无连接状态）。
+pub struct SurrealSession {
+    settings: SurrealSettings,
+    /// 是否已在服务端确保 ns/db 存在（SurrealDB 4.x 不再隐式建库：ns/db 不存在时
+    /// `INFO FOR DB` / `DEFINE TABLE` 全部报 `NotFound`）。首次请求前补一次 `DEFINE …​ IF NOT EXISTS`。
+    ensured: AtomicBool,
+}
+
+/// 连接设置。
+#[derive(Debug, Clone, PartialEq)]
+struct SurrealSettings {
+    /// 基础 URL（`http://host:port`，不含尾斜杠）
+    base_url: String,
+    /// 命名空间（`surreal-ns` 头）
+    namespace: String,
+    /// 数据库（`surreal-db` 头）
+    database: String,
+    /// 用户名
+    user: String,
+    /// 密码
+    password: String,
+    /// 请求超时
+    timeout: Duration,
+}
+
+impl SurrealSession {
+    /// 按 XCode 风格连接串打开（HTTP 无状态，设置即全部状态）。
+    pub fn open(conn_str: &ConnectionString) -> Result<Self> {
+        Ok(Self {
+            settings: parse_settings(conn_str)?,
+            ensured: AtomicBool::new(false),
+        })
+    }
+
+    /// 首次请求前确保名字空间 / 库存在（`DEFINE NAMESPACE/DATABASE IF NOT EXISTS`，幂等）。
+    ///
+    /// 实测（SurrealDB 4.1.0-nightly）：带指向不存在 ns/db 的 `surreal-ns` / `surreal-db` 头
+    /// 单独发这两条 `DEFINE … IF NOT EXISTS` **可以成功**（不必先切上下文）。
+    fn ensure_scope(&self) -> Result<()> {
+        if self.ensured.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let sql = format!(
+            "DEFINE NAMESPACE IF NOT EXISTS {}; DEFINE DATABASE IF NOT EXISTS {}",
+            quote_ident(&self.settings.namespace),
+            quote_ident(&self.settings.database)
+        );
+        let results = self.send(&sql)?;
+        // 失败不致命（可能是无权限建库）；后续语句自己会报错，这里只把错误原样抛给调用方
+        let _ = last_ok_result(&results, "确保名字空间/库存在")?;
+        self.ensured.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// 直接把语句发到 `/sql` 并解析（不做 ensure、不内联参数）。
+    fn send(&self, sql: &str) -> Result<Vec<StmtResult>> {
+        let text = post_text_headers(
+            &format!("{}/sql", self.settings.base_url),
+            sql,
+            Some((&self.settings.user, &self.settings.password)),
+            &[
+                ("surreal-ns", &self.settings.namespace),
+                ("surreal-db", &self.settings.database),
+            ],
+            self.settings.timeout,
+        )?;
+        parse_statements(&text)
+    }
+
+    /// 执行 SurrealQL 语句文本（先确保 ns/db 存在），返回每条语句的结果。
+    fn run(&self, sql: &str) -> Result<Vec<StmtResult>> {
+        self.ensure_scope()?;
+        self.send(sql)
+    }
+
+    /// 服务端版本（`GET /version` → `surrealdb-4.1.0-nightly-…`）。
+    pub fn server_version(&self) -> Result<String> {
+        get_text(
+            &format!("{}/version", self.settings.base_url),
+            Some((&self.settings.user, &self.settings.password)),
+            self.settings.timeout,
+        )
+    }
+}
+
+/// 单条语句的结果（`/sql` 响应数组的一项）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StmtResult {
+    /// 是否成功（`status == "OK"`）
+    pub ok: bool,
+    /// 结果（成功时是值，失败时是错误消息文本）
+    pub result: Json,
+    /// 失败时的错误消息
+    pub error: Option<String>,
+}
+
+/// 解析 `/sql` 响应：`[{"status":"OK","result":…}, …]`。
+pub fn parse_statements(text: &str) -> Result<Vec<StmtResult>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Json = serde_json::from_str(trimmed)
+        .map_err(|e| Error::Db(format!("SurrealDB 响应不是合法 JSON：{e}；响应片段：{}", snippet(trimmed))))?;
+    let items = match value {
+        Json::Array(items) => items,
+        other => vec![other],
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let status = item.get("status").and_then(Json::as_str).unwrap_or("OK");
+        let result = item.get("result").cloned().unwrap_or(Json::Null);
+        let ok = status.eq_ignore_ascii_case("OK");
+        let error = if ok {
+            None
+        } else {
+            Some(match &result {
+                Json::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+        };
+        out.push(StmtResult { ok, result, error });
+    }
+    Ok(out)
+}
+
+/// 取一片响应文本用于错误提示（截断，不整段倾倒）。
+fn snippet(text: &str) -> String {
+    text.chars().take(200).collect()
+}
+
+/// 解析连接串（与 XCode 键名兼容）。
+///
+/// 示例：`Server=127.0.0.1;Port=8000;Namespace=test;Database=test;Uid=root;Pwd=root;Provider=SurrealDB`
+fn parse_settings(cs: &ConnectionString) -> Result<SurrealSettings> {
+    let server = cs
+        .get("server")
+        .or(cs.get("host"))
+        .or(cs.get("data source"))
+        .unwrap_or("127.0.0.1")
+        .trim()
+        .to_string();
+    let database = cs
+        .get("database")
+        .or(cs.get("db"))
+        .or(cs.get("initial catalog"))
+        .unwrap_or("test")
+        .trim()
+        .to_string();
+    // 命名空间缺省跟随数据库名（SurrealDB 的 ns 与 db 通常同名起步）
+    let namespace = cs
+        .get("namespace")
+        .or(cs.get("ns"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&database)
+        .to_string();
+    let user = cs
+        .get("uid")
+        .or(cs.get("user"))
+        .or(cs.get("username"))
+        .unwrap_or("root")
+        .to_string();
+    let password = cs
+        .get("pwd")
+        .or(cs.get("password"))
+        .or(cs.get("passwd"))
+        .unwrap_or("root")
+        .to_string();
+    let timeout = match cs.get("timeout") {
+        Some(v) => Duration::from_secs(
+            v.parse::<u64>()
+                .map_err(|e| Error::Model(format!("无效的 Timeout \"{v}\"：{e}")))?,
+        ),
+        None => Duration::from_secs(30),
+    };
+    // Server 已带协议前缀时直接用（允许 https 反向代理）；否则按 http + Port 拼
+    let base_url = if server.starts_with("http://") || server.starts_with("https://") {
+        server.trim_end_matches('/').to_string()
+    } else {
+        let port = cs
+            .get("port")
+            .map(|v| {
+                v.parse::<u16>()
+                    .map_err(|e| Error::Model(format!("无效的 Port \"{v}\"：{e}")))
+            })
+            .transpose()?
+            .unwrap_or(8000);
+        format!("http://{server}:{port}")
+    };
+    Ok(SurrealSettings {
+        base_url,
+        namespace,
+        database,
+        user,
+        password,
+        timeout,
+    })
+}
+
+/// JSON 值 → `DbValue`（数组/对象按紧凑 JSON 文本承载，向量列读回即 `[1,2,3,4]`）。
+fn json_to_dbvalue(value: &Json) -> DbValue {
+    match value {
+        Json::Null => DbValue::Null,
+        Json::Bool(v) => DbValue::Bool(*v),
+        Json::Number(v) => {
+            if let Some(i) = v.as_i64() {
+                DbValue::Int(i)
+            } else if let Some(f) = v.as_f64() {
+                DbValue::Float(f)
+            } else {
+                DbValue::Text(v.to_string())
+            }
+        }
+        Json::String(v) => DbValue::Text(v.clone()),
+        Json::Array(_) | Json::Object(_) => DbValue::Text(value.to_string()),
+    }
+}
+
+/// 把一条语句的结果（数组 / 对象 / 标量）转成 `RowSet`。
+fn result_to_rowset(result: &Json) -> RowSet {
+    let records: Vec<&Json> = match result {
+        Json::Array(items) => items.iter().collect(),
+        Json::Null => Vec::new(),
+        other => vec![other],
+    };
+
+    // 列名：各行对象 key 的并集（按首次出现顺序）
+    let mut columns: Vec<String> = Vec::new();
+    for record in &records {
+        if let Json::Object(map) = record {
+            for key in map.keys() {
+                if !columns.iter().any(|c| c == key) {
+                    columns.push(key.clone());
+                }
+            }
+        }
+    }
+    if columns.is_empty() && !records.is_empty() {
+        columns.push("value".to_string());
+    }
+
+    let mut set = RowSet::new(columns.clone());
+    for record in records {
+        let mut values = Vec::with_capacity(columns.len());
+        for column in &columns {
+            let cell = match record {
+                Json::Object(map) => map.get(column).map(json_to_dbvalue).unwrap_or(DbValue::Null),
+                other => json_to_dbvalue(other),
+            };
+            values.push(cell);
+        }
+        set.push(values);
+    }
+    set
+}
+
+/// 取最后一条成功语句的结果；任一条失败即报错（带语句序号与错误消息）。
+fn last_ok_result(results: &[StmtResult], context: &str) -> Result<Json> {
+    for (index, item) in results.iter().enumerate() {
+        if !item.ok {
+            return Err(Error::Db(format!(
+                "SurrealDB {context}失败（第 {} 条语句）：{}",
+                index + 1,
+                item.error.clone().unwrap_or_default()
+            )));
+        }
+    }
+    Ok(results
+        .last()
+        .map(|r| r.result.clone())
+        .unwrap_or(Json::Null))
+}
+
+impl SqlSession for SurrealSession {
+    fn kind(&self) -> DatabaseKind {
+        DatabaseKind::SurrealDb
+    }
+
+    fn ping(&mut self) -> Result<()> {
+        // `RETURN true` 不依赖任何表，一次 HTTP 往返即可判活
+        let _ = self.query("RETURN true", &[])?;
+        Ok(())
+    }
+
+    fn execute(&mut self, sql: &str, params: &[DbValue]) -> Result<u64> {
+        let sql = inline_params(sql, params, LiteralStyle::Surreal)?;
+        let results = self.run(&sql)?;
+        let result = last_ok_result(&results, "执行")?;
+        Ok(match result {
+            Json::Array(items) => items.len() as u64,
+            Json::Object(_) => 1,
+            Json::Null => 0,
+            _ => 1,
+        })
+    }
+
+    fn query(&mut self, sql: &str, params: &[DbValue]) -> Result<RowSet> {
+        let sql = inline_params(sql, params, LiteralStyle::Surreal)?;
+        let results = self.run(&sql)?;
+        let result = last_ok_result(&results, "查询")?;
+        Ok(result_to_rowset(&result))
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        // HTTP `/sql` 每个请求独立；跨请求事务需 WebSocket `/rpc` 会话（见模块注释）
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn last_identity(&mut self) -> Result<i64> {
+        // SurrealDB 无「最近一次自增值」全局函数；自增列走 `insert_and_get_identity` 的回读路径
+        Ok(0)
+    }
+
+    fn insert_and_get_identity(
+        &mut self,
+        sql: &str,
+        params: &[DbValue],
+        table: Option<&str>,
+    ) -> Result<i64> {
+        let _ = table;
+        let sql = inline_params(sql, params, LiteralStyle::Surreal)?;
+        let results = self.run(&sql)?;
+        let result = last_ok_result(&results, "插入")?;
+        let set = result_to_rowset(&result);
+        let Some(row) = set.first() else {
+            return Ok(0);
+        };
+        // 返回的记录里找自增列（模型里通常叫 `Id`；SurrealDB 的 record id 是 `id`，两者都在）
+        for (name, value) in row.entries() {
+            if name.eq_ignore_ascii_case("Id") {
+                return Ok(value.as_i64().unwrap_or(0));
+            }
+        }
+        Ok(0)
+    }
+
+    fn table_exists(&mut self, table: &str) -> Result<bool> {
+        let results = self.run("INFO FOR DB")?;
+        let result = last_ok_result(&results, "读取库信息")?;
+        let tables = result.get("tables").and_then(Json::as_object);
+        Ok(tables.is_some_and(|map| map.keys().any(|k| k.eq_ignore_ascii_case(table))))
+    }
+
+    fn table_columns(&mut self, table: &str) -> Result<Vec<String>> {
+        let sql = format!("INFO FOR TABLE {}", quote_ident(table));
+        let results = self.run(&sql)?;
+        let result = last_ok_result(&results, "读取表信息")?;
+        let mut columns: Vec<String> = Vec::new();
+        if let Some(fields) = result.get("fields").and_then(Json::as_object) {
+            for key in fields.keys() {
+                // 只取顶层字段（嵌套字段在 INFO 里写作 `a.b`）
+                if key.contains('.') {
+                    continue;
+                }
+                columns.push(key.clone());
+            }
+        }
+        Ok(columns)
+    }
+}
+
+/// SurrealQL 标识符（反引号引用，内部反引号双写）。
+fn quote_ident(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_parsing_defaults_and_explicit() {
+        let cs = ConnectionString::parse(
+            "Server=127.0.0.1;Port=8000;Namespace=app;Database=main;Uid=root;Pwd=root;Provider=SurrealDB",
+        );
+        let s = parse_settings(&cs).unwrap();
+        assert_eq!(s.base_url, "http://127.0.0.1:8000");
+        assert_eq!(s.namespace, "app");
+        assert_eq!(s.database, "main");
+        assert_eq!(s.user, "root");
+        assert_eq!(s.password, "root");
+
+        // 命名空间缺省跟随数据库名；端口缺省 8000
+        let cs2 = ConnectionString::parse("Server=db.local;Database=demo;Provider=surreal");
+        let s2 = parse_settings(&cs2).unwrap();
+        assert_eq!(s2.base_url, "http://db.local:8000");
+        assert_eq!(s2.namespace, "demo");
+        assert_eq!(s2.database, "demo");
+
+        // Server 自带协议前缀（反代 https）时原样使用
+        let cs3 = ConnectionString::parse(
+            "Server=https://surreal.example.com/;Database=demo;Namespace=ns;Provider=SurrealDB",
+        );
+        let s3 = parse_settings(&cs3).unwrap();
+        assert_eq!(s3.base_url, "https://surreal.example.com");
+        assert_eq!(s3.namespace, "ns");
+    }
+
+    #[test]
+    fn parse_statements_reads_ok_and_err_items() {
+        let text = r#"[{"status":"OK","time":"1.2ms","result":[{"id":"t:1","Id":1,"Name":"a"}]},
+                        {"status":"ERR","time":"0.1ms","result":"Parse error: boom"}]"#;
+        let items = parse_statements(text).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].ok);
+        assert_eq!(items[0].result[0]["Name"], Json::String("a".into()));
+        assert!(!items[1].ok);
+        assert_eq!(items[1].error.as_deref(), Some("Parse error: boom"));
+    }
+
+    #[test]
+    fn result_to_rowset_unions_object_keys() {
+        let result: Json = serde_json::from_str(
+            r#"[{"id":"t:1","Id":1,"Name":"a"},{"id":"t:2","Id":2,"Extra":true}]"#,
+        )
+        .unwrap();
+        let set = result_to_rowset(&result);
+        let columns: Vec<&str> = set.columns.iter().map(String::as_str).collect();
+        assert_eq!(columns, vec!["id", "Id", "Name", "Extra"]);
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.rows[1].get_by_name("Extra"), Some(&DbValue::Bool(true)));
+        // 缺列按 Null 补齐
+        assert_eq!(set.rows[1].get_by_name("Name"), Some(&DbValue::Null));
+    }
+
+    #[test]
+    fn json_values_convert_like_other_drivers() {
+        let result: Json = serde_json::from_str(
+            r#"[{"i":7,"f":1.5,"s":"x","b":true,"n":null,"arr":[1,2,3],"obj":{"k":1}}]"#,
+        )
+        .unwrap();
+        let set = result_to_rowset(&result);
+        let row = set.first().unwrap();
+        assert_eq!(row.get_by_name("i"), Some(&DbValue::Int(7)));
+        assert_eq!(row.get_by_name("f"), Some(&DbValue::Float(1.5)));
+        assert_eq!(row.get_by_name("s"), Some(&DbValue::Text("x".into())));
+        assert_eq!(row.get_by_name("b"), Some(&DbValue::Bool(true)));
+        assert_eq!(row.get_by_name("n"), Some(&DbValue::Null));
+        // 向量列（SurrealDB `array<float>`）读回是紧凑文本 `[1,2,3]`
+        assert_eq!(
+            row.get_by_name("arr"),
+            Some(&DbValue::Text("[1,2,3]".into()))
+        );
+    }
+}

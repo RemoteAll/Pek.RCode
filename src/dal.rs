@@ -540,6 +540,7 @@ fn create_session(kind: DatabaseKind, conn_str: &ConnectionString) -> Result<Box
         DatabaseKind::InfluxDb => open_influxdb(conn_str),
         DatabaseKind::Hana => open_hana(conn_str),
         DatabaseKind::MongoDb => open_mongodb(conn_str),
+        DatabaseKind::SurrealDb => open_surreal(conn_str),
         // ODBC 桥：DB2 / 达梦 / IRIS / Access 共用一套通用驱动
         DatabaseKind::Db2 | DatabaseKind::DaMeng | DatabaseKind::Iris | DatabaseKind::Access => {
             open_odbc(kind, conn_str)
@@ -647,6 +648,15 @@ fn open_mongodb(conn_str: &ConnectionString) -> Result<Box<dyn SqlSession>> {
 #[cfg(not(feature = "driver-mongodb"))]
 fn open_mongodb(_conn_str: &ConnectionString) -> Result<Box<dyn SqlSession>> {
     Err(driver_missing("MongoDB", "driver-mongodb"))
+}
+
+#[cfg(feature = "driver-surreal")]
+fn open_surreal(conn_str: &ConnectionString) -> Result<Box<dyn SqlSession>> {
+    Ok(Box::new(crate::surreal::SurrealSession::open(conn_str)?))
+}
+#[cfg(not(feature = "driver-surreal"))]
+fn open_surreal(_conn_str: &ConnectionString) -> Result<Box<dyn SqlSession>> {
+    Err(driver_missing("SurrealDB", "driver-surreal"))
 }
 
 #[cfg(feature = "driver-odbc")]

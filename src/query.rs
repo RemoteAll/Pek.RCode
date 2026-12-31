@@ -283,6 +283,22 @@ impl Where {
                     if cond.values.is_empty() {
                         // 空集合：IN → 恒假；NOT IN → 恒真（避免生成非法 SQL）
                         out.push_str(if cond.op == Op::In { "1 = 0" } else { "1 = 1" });
+                    } else if kind == DatabaseKind::SurrealDb {
+                        // SurrealQL：集合字面量是 `[...]`
+                        push_quoted_or_raw(kind, out, &cond.column);
+                        out.push_str(if cond.op == Op::In {
+                            " IN ["
+                        } else {
+                            " NOT IN ["
+                        });
+                        for (position, value) in cond.values.iter().enumerate() {
+                            if position > 0 {
+                                out.push_str(", ");
+                            }
+                            kind.push_placeholder(out, params.len());
+                            params.push(value.clone());
+                        }
+                        out.push(']');
                     } else {
                         push_quoted_or_raw(kind, out, &cond.column);
                         out.push_str(if cond.op == Op::In {
@@ -301,6 +317,19 @@ impl Where {
                     }
                 }
                 Op::Between => {
+                    if kind == DatabaseKind::SurrealDb {
+                        // SurrealQL 没有 BETWEEN：展开成两个比较
+                        push_quoted_or_raw(kind, out, &cond.column);
+                        out.push_str(" >= ");
+                        kind.push_placeholder(out, params.len());
+                        params.push(cond.values[0].clone());
+                        out.push_str(" AND ");
+                        push_quoted_or_raw(kind, out, &cond.column);
+                        out.push_str(" <= ");
+                        kind.push_placeholder(out, params.len());
+                        params.push(cond.values[1].clone());
+                        continue;
+                    }
                     push_quoted_or_raw(kind, out, &cond.column);
                     out.push_str(" BETWEEN ");
                     kind.push_placeholder(out, params.len());
@@ -328,9 +357,24 @@ impl Where {
                         out.push_str(part);
                     }
                 }
+                Op::Like | Op::NotLike if kind == DatabaseKind::SurrealDb => {
+                    // SurrealQL 没有 LIKE：用 `string::matches(字段, 正则)`
+                    let pattern = cond.values[0].to_text();
+                    if cond.op == Op::NotLike {
+                        out.push('!');
+                    }
+                    out.push_str("string::matches(");
+                    push_quoted_or_raw(kind, out, &cond.column);
+                    out.push_str(", ");
+                    kind.push_placeholder(out, params.len());
+                    params.push(DbValue::Text(like_to_regex(&pattern)));
+                    out.push(')');
+                }
                 _ => {
                     let op = match cond.op {
                         Op::Eq => "=",
+                        // SurrealQL 的不等号是 `!=`（`<>` 不是它的运算符）
+                        Op::Ne if kind == DatabaseKind::SurrealDb => "!=",
                         Op::Ne => "<>",
                         Op::Gt => ">",
                         Op::Ge => ">=",
@@ -351,6 +395,25 @@ impl Where {
         }
         out.push(')');
     }
+}
+
+/// SQL `LIKE` 模式 → 正则（供 SurrealQL `string::matches` 用）：`%` → `.*`、`_` → `.`。
+fn like_to_regex(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    out.push('^');
+    for ch in pattern.chars() {
+        match ch {
+            '%' => out.push_str(".*"),
+            '_' => out.push('.'),
+            c if "\\.^$*+?()[]{}|".contains(c) => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('$');
+    out
 }
 
 /// 列名 → SQL 片段**追加**（普通标识符按方言引用，`Table.Column` 逐段引用；含非标识符字符时原样）。

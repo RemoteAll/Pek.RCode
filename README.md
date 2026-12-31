@@ -41,6 +41,7 @@ Pek 生态的 Rust 数据中间件（独立项目）：让 C#/.NET 项目（DH.N
 | `firebird` | `Firebird.cs` | ✅ **可执行**（rsfbclient 动态加载 fbclient.dll；Remote/Embedded 双模式） |
 | `odbc` | `Db2.cs` / `DaMeng.cs` / `Iris.cs` / `Access.cs` | ✅ **可执行**（odbc-api 桥：DB2 / 达梦 / IRIS / Access） |
 | `mongodb` | `MongoDb.cs` | ✅ **可执行**（SQL 子集翻译为文档操作；无独立查询语言） |
+| `surreal` | —（DH.NCode 无对应类） | ✅ **可执行**（HTTP `POST /sql` 直发 **SurrealQL**：`DEFINE TABLE/FIELD/INDEX/SEQUENCE`、`START n LIMIT m`、HNSW/FullText 索引；`INFO FOR DB/TABLE` 反向工程） |
 | `http` / `rt` | — | 内部公共层：HTTP 驱动共用传输层、异步驱动共用 tokio 运行时 |
 | `sqlbuild` | `InsertBuilder` / `SelectBuilder` | ✅ INSERT/UPDATE/DELETE/SELECT/COUNT |
 | `query` | `WhereExpression` / `PageParameter` | ✅ 链式条件 + 分页/取前 N |
@@ -80,7 +81,7 @@ DH.NCode 内置的全部数据库驱动均已接入（provider 名称与 XCode �
 
 | 状态 | 数据库 |
 |------|--------|
-| ✅ 已接入驱动 | SQLite、MySQL/MariaDB、SQL Server、PostgreSQL（含 HighGo/瀚高、KingBase/金仓）、VastBase/海量（PostgreSQL 协议，独立驱动组件）、Oracle、DuckDB、ClickHouse、TDengine、InfluxDB、SAP HANA、Firebird、DB2、达梦（DaMeng）、IRIS、Access、MongoDB、NovaDb（复用 MySQL 协议）、**network**（XCode 远程服务协议：SQL 转发到远端 DbServer，服务端可为 C# `DbServer` 或本仓 `examples/dbserver`） |
+| ✅ 已接入驱动 | SQLite、MySQL/MariaDB、SQL Server、PostgreSQL（含 HighGo/瀚高、KingBase/金仓）、VastBase/海量（PostgreSQL 协议，独立驱动组件）、Oracle、DuckDB、ClickHouse、TDengine、InfluxDB、SAP HANA、Firebird、DB2、达梦（DaMeng）、IRIS、Access、MongoDB、NovaDb（复用 MySQL 协议）、**SurrealDB**（SurrealQL 原生，HTTP `/sql`，默认端口 8000）、**network**（XCode 远程服务协议：SQL 转发到远端 DbServer，服务端可为 C# `DbServer` 或本仓 `examples/dbserver`） |
 | ⚠️ 边界 | `sqlce`（SSCE 已停止维护且无可行运行时；建议迁移 SQLite） |
 
 ---

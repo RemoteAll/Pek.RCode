@@ -58,6 +58,10 @@ pub fn insert_sql_named(
         }
         first = false;
         kind.push_quoted(&mut columns_sql, name);
+        if let Some(lit) = surreal_vector_literal(kind, table, name, value) {
+            marks_sql.push_str(&lit);
+            continue;
+        }
         kind.push_placeholder(&mut marks_sql, index);
         params.push(value.clone());
     }
@@ -151,6 +155,10 @@ pub fn insert_sql_owned_named<S: AsRef<str>>(
         }
         first = false;
         kind.push_quoted(&mut columns_sql, name);
+        if let Some(lit) = surreal_vector_literal(kind, table, name, &value) {
+            marks_sql.push_str(&lit);
+            continue;
+        }
         kind.push_placeholder(&mut marks_sql, index);
         params.push(value);
     }
@@ -775,8 +783,13 @@ pub fn update_sql_named(
         if position > 0 {
             sql.push_str(", ");
         }
-        kind.push_quoted(&mut sql, column_name(table, field)?);
+        let name = column_name(table, field)?;
+        kind.push_quoted(&mut sql, name);
         sql.push_str(" = ");
+        if let Some(lit) = surreal_vector_literal(kind, table, name, value) {
+            sql.push_str(&lit);
+            continue;
+        }
         kind.push_placeholder(&mut sql, params.len());
         params.push(value.clone());
     }
@@ -813,8 +826,13 @@ pub fn update_sql_owned_named<S: AsRef<str>>(
         if position > 0 {
             sql.push_str(", ");
         }
-        kind.push_quoted(&mut sql, column_name(table, field.as_ref())?);
+        let name = column_name(table, field.as_ref())?;
+        kind.push_quoted(&mut sql, name);
         sql.push_str(" = ");
+        if let Some(lit) = surreal_vector_literal(kind, table, name, &value) {
+            sql.push_str(&lit);
+            continue;
+        }
         kind.push_placeholder(&mut sql, params.len());
         params.push(value);
     }
@@ -1072,7 +1090,46 @@ pub fn delete_sql_named(
         sql.push_str(" WHERE ");
         filter.render_into(kind, &mut params, &mut sql);
     }
+    // SurrealDB 的 DELETE 默认 `result: []`（不回行）→ 影响行数恒 0；`RETURN BEFORE` 才回被删记录
+    if kind == DatabaseKind::SurrealDb {
+        sql.push_str(" RETURN BEFORE");
+    }
     (sql, params)
+}
+
+/// SurrealDB 向量列字面量内联。
+///
+/// ORM 侧按 wodenbase 的约定把向量传成文本 `[1,2,3,4]`（MySQL 的 `VECTOR` 认这种文本），
+/// 但 SurrealQL 的 `array<float, N>` 字段**只接受数组字面量**（传字符串报
+/// `Couldn't coerce … Expected none | array<float, 4> but found '[1,0,0,0]'`）。
+/// 这里把**向量列**的这类文本校验后直接内联成数组字面量（不进参数表）。
+fn surreal_vector_literal(
+    kind: DatabaseKind,
+    table: &TableMeta,
+    column: &str,
+    value: &DbValue,
+) -> Option<String> {
+    if kind != DatabaseKind::SurrealDb {
+        return None;
+    }
+    let col = table.column(column)?;
+    if col.data_type != crate::types::DataType::Vector {
+        return None;
+    }
+    let DbValue::Text(text) = value else {
+        return None;
+    };
+    let trimmed = text.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    let numeric = trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | ',' | ' ' | 'e' | 'E' | '[' | ']'));
+    if !numeric {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// 组装**分批删除**语句（每批最多 `batch_size` 行；对应 C# `IDbDatabase.BuildDeleteSql`）。
@@ -1172,6 +1229,19 @@ pub fn count_sql_named(
 ) -> (String, Vec<DbValue>) {
     let mut params = Vec::new();
     let mut sql = String::with_capacity(32 + table_name.len());
+    // SurrealQL 没有 `COUNT(*)`：聚合函数写成 `count()`，并加 `GROUP ALL` 保证无论有无分组都回一行
+    if kind == DatabaseKind::SurrealDb {
+        sql.push_str("SELECT count() FROM ");
+        kind.push_quoted(&mut sql, table_name);
+        if let Some(filter) = filter
+            && !filter.is_empty()
+        {
+            sql.push_str(" WHERE ");
+            filter.render_into(kind, &mut params, &mut sql);
+        }
+        sql.push_str(" GROUP ALL");
+        return (sql, params);
+    }
     sql.push_str("SELECT COUNT(*) FROM ");
     kind.push_quoted(&mut sql, table_name);
     if let Some(filter) = filter

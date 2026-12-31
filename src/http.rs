@@ -20,6 +20,9 @@ pub enum LiteralStyle {
     TDengine,
     /// InfluxQL / 行协议：单引号转义 `\'`；布尔用 `true/false`
     Influx,
+    /// SurrealQL：字符串单引号反斜杠转义；布尔 `true/false`；浮点带 `f` 后缀；
+    /// 小数 `type::decimal('…')`；时间 `type::datetime('…Z')`；二进制 `encoding::base64::decode('…')`
+    Surreal,
 }
 
 /// 把 SQL 中的 `?` 占位符按顺序替换为字面量（跳过单引号字符串内部）。
@@ -59,7 +62,7 @@ pub fn render_literal(value: &DbValue, style: LiteralStyle) -> String {
     match value {
         DbValue::Null => "NULL".to_string(),
         DbValue::Bool(v) => match style {
-            LiteralStyle::Influx => {
+            LiteralStyle::Influx | LiteralStyle::Surreal => {
                 if *v {
                     "true".into()
                 } else {
@@ -77,22 +80,41 @@ pub fn render_literal(value: &DbValue, style: LiteralStyle) -> String {
         DbValue::Int(v) => v.to_string(),
         DbValue::Float(v) => {
             if v.is_finite() {
-                v.to_string()
+                match style {
+                    // SurrealQL 浮点字面量带 `f` 后缀（`1.0f`）：不带会被解成整数
+                    LiteralStyle::Surreal => format!("{v:?}f"),
+                    _ => v.to_string(),
+                }
             } else {
                 "NULL".into()
             }
         }
-        DbValue::Decimal(v) => v.to_string(),
+        DbValue::Decimal(v) => match style {
+            // SurrealQL：`type::decimal('12.5')`（保证任意精度/标度都被精确解析）
+            LiteralStyle::Surreal => format!("type::decimal('{v}')"),
+            _ => v.to_string(),
+        },
         DbValue::Text(v) => quote_string(v, style),
         DbValue::Blob(v) => match style {
             // ClickHouse：十六进制转字符串
             LiteralStyle::ClickHouse => format!("unhex('{}')", to_hex(v)),
             // 标准 SQL：十六进制二进制字面量
             LiteralStyle::Standard => format!("X'{}'", to_hex(v)),
+            // SurrealQL：base64 解码成 bytes
+            LiteralStyle::Surreal => {
+                format!("encoding::base64::decode('{}')", base64_encode(v))
+            }
             // TDengine/InfluxDB：二进制字面量不受支持，降级为十六进制文本
             _ => quote_string(&to_hex(v), style),
         },
-        DbValue::DateTime(v) => quote_string(&format_datetime(v), style),
+        DbValue::DateTime(v) => match style {
+            // SurrealQL 的 datetime 是 UTC：`type::datetime('2026-12-31T10:00:00.0000000Z')`
+            LiteralStyle::Surreal => {
+                let text = format_datetime(v).replacen(' ', "T", 1);
+                format!("type::datetime('{text}Z')")
+            }
+            _ => quote_string(&format_datetime(v), style),
+        },
     }
 }
 
@@ -347,6 +369,44 @@ fn send_post(
 /// 发送 HTTP GET，返回响应体文本。
 pub fn get_text(url: &str, auth: Option<(&str, &str)>, timeout: Duration) -> Result<String> {
     get_text_auth(url, auth, None, timeout, None)
+}
+
+/// 发送 HTTP POST 文本，并附带**自定义请求头**（SurrealDB 的 `surreal-ns` / `surreal-db`）。
+pub fn post_text_headers(
+    url: &str,
+    body: &str,
+    auth: Option<(&str, &str)>,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<String> {
+    let agent = agent(timeout);
+    let mut request = agent
+        .post(url)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("Accept", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    if let Some((user, password)) = auth {
+        let token = base64_encode(format!("{user}:{password}").as_bytes());
+        request = request.header("Authorization", &format!("Basic {token}"));
+    }
+    let mut response = request
+        .send(body)
+        .map_err(|e| Error::Db(format!("HTTP 请求失败：{e}")))?;
+    let status = response.status();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| Error::Db(format!("读取 HTTP 响应失败：{e}")))?;
+    if !status.is_success() {
+        return Err(Error::Db(format!(
+            "HTTP {}：{}",
+            status.as_u16(),
+            text.trim()
+        )));
+    }
+    Ok(text)
 }
 
 /// 同 [`get_text`]，可携带 `User-Agent`（`None` = 不发送该头）。

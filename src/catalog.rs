@@ -114,6 +114,7 @@ pub fn supports_index_catalog(kind: DatabaseKind) -> bool {
             | DatabaseKind::Hana
             | DatabaseKind::Db2
             | DatabaseKind::DaMeng
+            | DatabaseKind::SurrealDb
     )
 }
 
@@ -152,6 +153,8 @@ pub fn read_tables(
         DatabaseKind::ClickHouse => read_clickhouse(session)?,
         DatabaseKind::TDengine => read_tdengine(session)?,
         DatabaseKind::InfluxDb => read_influxdb(session)?,
+        // SurrealDB：没有 information_schema —— 读 `INFO FOR DB` / `INFO FOR TABLE` 里的 DEFINE 文本
+        DatabaseKind::SurrealDb => read_surreal(session)?,
         other => return Err(unsupported(other)),
     };
     if let Some(names) = names {
@@ -187,6 +190,7 @@ pub fn read_indexes(
         | DatabaseKind::ClickHouse
         | DatabaseKind::TDengine
         | DatabaseKind::InfluxDb => Ok(Vec::new()),
+        DatabaseKind::SurrealDb => surreal_indexes(session, table),
         other => Err(unsupported(other)),
     }
 }
@@ -599,6 +603,215 @@ fn non_empty(text: String) -> Option<String> {
 /// 可选整数（NULL/非数字 → `None`）。
 fn opt_i32(row: &DbRow, i: usize) -> Option<i32> {
     row.get(i).and_then(DbValue::as_i64).map(|v| v as i32)
+}
+
+/// SurrealDB：读表目录（`INFO FOR DB` + 每表 `INFO FOR TABLE`）。
+///
+/// SurrealDB 没有 `information_schema`：结构信息在 `INFO FOR DB` / `INFO FOR TABLE` 返回的
+/// DEFINE 语句文本里（`fields` / `indexes` 两个 map 的值就是 `DEFINE …` 原文）。
+/// 说明：SurrealDB 字段本身没有「序号」，列顺序按字段名字典序（模型里列顺序对它无意义）。
+fn read_surreal(session: &mut dyn SqlSession) -> Result<Vec<TableInfo>> {
+    let mut result: Vec<TableInfo> = Vec::new();
+    let db = session.query("INFO FOR DB", &[])?;
+    let Some(row) = db.rows.first() else {
+        return Ok(result);
+    };
+    let tables_json = row.get_by_name("tables").map(DbValue::to_text).unwrap_or_default();
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&tables_json)
+    else {
+        return Ok(result);
+    };
+    let mut names: Vec<String> = map.keys().cloned().collect();
+    names.sort();
+    for name in names {
+        let sql = format!("INFO FOR TABLE {}", DatabaseKind::SurrealDb.quote(&name));
+        let info = session.query(&sql, &[])?;
+        let (columns, indexes) = match info.rows.first() {
+            Some(row) => (
+                surreal_fields_of(row),
+                surreal_indexes_of(row),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        result.push(TableInfo {
+            name,
+            description: String::new(),
+            columns,
+            indexes,
+        });
+    }
+    Ok(result)
+}
+
+/// SurrealDB：读取单表索引（`INFO FOR TABLE` 的 `indexes` map）。
+fn surreal_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<IndexInfo>> {
+    let sql = format!("INFO FOR TABLE {}", DatabaseKind::SurrealDb.quote(table));
+    let info = session.query(&sql, &[])?;
+    Ok(info.rows.first().map(surreal_indexes_of).unwrap_or_default())
+}
+
+/// `INFO FOR TABLE` 行的 `fields` → 列目录。
+fn surreal_fields_of(row: &DbRow) -> Vec<ColumnInfo> {
+    let mut columns: Vec<ColumnInfo> = Vec::new();
+    let json = row.get_by_name("fields").map(DbValue::to_text).unwrap_or_default();
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str::<serde_json::Value>(&json)
+    else {
+        return columns;
+    };
+    let mut names: Vec<&String> = fields.keys().collect();
+    names.sort();
+    for name in names {
+        // 嵌套字段在 INFO 里写作 `a.b`：顶层列才建模
+        if name.contains('.') {
+            continue;
+        }
+        let define = fields[name].as_str().unwrap_or_default();
+        columns.push(surreal_field_to_column(name, define));
+    }
+    columns
+}
+
+/// 一条 `DEFINE FIELD … ON TABLE … TYPE …` → `ColumnInfo`。
+fn surreal_field_to_column(name: &str, define: &str) -> ColumnInfo {
+    let ty = define_clause(define, "TYPE ").unwrap_or_default();
+    let raw_type = ty.clone();
+    let ty_trim = ty.trim();
+    // SurrealDB 4.x 的 `INFO FOR TABLE` 把 `option<T>` 规范化成 `none | T`
+    let (inner, nullable) = match ty_trim
+        .strip_prefix("option<")
+        .and_then(|t| t.strip_suffix('>'))
+    {
+        Some(inner) => (inner.trim().to_string(), true),
+        None => match ty_trim.strip_prefix("none |") {
+            Some(rest) => (rest.trim().to_string(), true),
+            None => (ty_trim.to_string(), false),
+        },
+    };
+    let (data_type, length) = surreal_type_to_rcode(&inner);
+    // `INFO` 里函数名会被反引号包起来：``DEFAULT `sequence`::nextval('sq')``
+    let identity = define.contains("nextval(");
+    let default_value = if identity {
+        None
+    } else {
+        define_clause(define, "DEFAULT ")
+    };
+    ColumnInfo {
+        name: name.to_string(),
+        raw_type,
+        data_type,
+        length,
+        precision: 0,
+        scale: 0,
+        identity,
+        primary_key: false,
+        nullable,
+        default_value,
+        description: String::new(),
+    }
+}
+
+/// 取 `DEFINE …` 文本里某个子句（如 `TYPE `）的值：到下一个子句关键字为止。
+fn define_clause(define: &str, key: &str) -> Option<String> {
+    let start = define.find(key)? + key.len();
+    let rest = &define[start..];
+    let mut end = rest.len();
+    for kw in [
+        " DEFAULT ",
+        " VALUE ",
+        " ASSERT ",
+        " PERMISSIONS ",
+        " READONLY",
+        " REFERENCE",
+        " FLEXIBLE",
+        " COMMENT ",
+        " UNIQUE",
+        " HNSW ",
+        " FULLTEXT ",
+        " SEARCH ",
+        " FIELDS ",
+    ] {
+        if let Some(pos) = rest.find(kw)
+            && pos < end
+        {
+            end = pos;
+        }
+    }
+    let value = rest[..end].trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// SurrealQL 类型 → （RCode `DataType`，长度/维度）。
+fn surreal_type_to_rcode(ty: &str) -> (DataType, i32) {
+    let t = ty.trim();
+    match t {
+        "bool" => (DataType::Boolean, 0),
+        "int" => (DataType::Int64, 0),
+        "float" => (DataType::Double, 0),
+        "decimal" => (DataType::Decimal, 0),
+        "string" | "uuid" => (DataType::String, 0),
+        "datetime" => (DataType::DateTime, 0),
+        "bytes" => (DataType::Binary, 0),
+        "object" => (DataType::Json, 0),
+        _ if t.starts_with("array<float") => {
+            // `array<float, N>`：N 即向量维度
+            let dim = t
+                .split(',')
+                .nth(1)
+                .and_then(|part| part.trim_end_matches('>').trim().parse::<i32>().ok())
+                .unwrap_or(0);
+            (DataType::Vector, dim)
+        }
+        _ => (DataType::String, 0),
+    }
+}
+
+/// `INFO FOR TABLE` 行的 `indexes` → 索引目录。
+fn surreal_indexes_of(row: &DbRow) -> Vec<IndexInfo> {
+    let mut indexes: Vec<IndexInfo> = Vec::new();
+    let json = row.get_by_name("indexes").map(DbValue::to_text).unwrap_or_default();
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&json)
+    else {
+        return indexes;
+    };
+    let mut names: Vec<&String> = map.keys().collect();
+    names.sort();
+    for name in names {
+        let define = map[name].as_str().unwrap_or_default();
+        let method = if define.contains(" HNSW ") {
+            IndexMethod::Hnsw
+        } else if define.contains(" FULLTEXT ") {
+            IndexMethod::FullText
+        } else {
+            IndexMethod::BTree
+        };
+        let fields = define_clause(define, "FIELDS ")
+            .map(|text| {
+                text.split(',')
+                    .map(|c| c.trim().trim_matches('`').to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default();
+        let mut vector = IndexVectorInfo::default();
+        if let Some(metric) = define_clause(define, "DIST ") {
+            vector.metric = non_empty(metric);
+        }
+        if let Some(efc) = define_clause(define, "EFC ") {
+            vector.ef_construction = efc.trim().parse::<i32>().ok();
+        }
+        if let Some(m) = define_clause(define, " M ") {
+            vector.m = m.trim().parse::<i32>().ok();
+        }
+        indexes.push(IndexInfo {
+            name: name.to_string(),
+            columns: fields,
+            unique: define.contains(" UNIQUE"),
+            method,
+            where_clause: None,
+            vector,
+        });
+    }
+    indexes
 }
 
 /// MySQL：读取单表非主键索引。

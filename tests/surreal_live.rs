@@ -1,0 +1,256 @@
+//! SurrealDB 真库回归：SurrealQL 原生驱动（HTTP `POST /sql`）。
+//!
+//! 守三件事：
+//! 1. `Provider=SurrealDB`（及别名 `surreal` / `sdb`）解析为 [`DatabaseKind::SurrealDb`]；
+//! 2. SurrealQL 方言的建表（`DEFINE TABLE` / `FIELD` / `SEQUENCE` / `INDEX`）能真建出来，
+//!    `sync_schema` 首次建表 + 二次幂等；
+//! 3. `TableRef` 的 CRUD 走通：`insert`（自增 Id 从 `INSERT … RETURN` 的记录里回读）、
+//!    `find_by_pk`、`query`、`count`、`update_where`、`delete_where`；
+//! 4. 向量列（`array<float, N>`）+ HNSW / FULLTEXT / UNIQUE 索引的 `DEFINE INDEX` 能建出来；
+//! 5. 反向工程（`INFO FOR DB` / `INFO FOR TABLE`）读回表、列、索引。
+//!
+//! 运行方式（连接串请指向**测试库**）：
+//!
+//! ```powershell
+//! $env:RCODE_SURREAL = "Server=127.0.0.1;Port=8000;Namespace=rcode;Database=rcode_test;Uid=root;Pwd=root;Provider=SurrealDB"
+//! cargo test --no-default-features --features "driver-mysql,tls-native,database,driver-surreal" --test surreal_live -- --test-threads=1
+//! ```
+//!
+//! 安全说明：只创建/删除 `rcode_sr_` 前缀的专用表，不触碰其它表。
+
+use pek_rcode::{Dal, DatabaseKind, DbValue, EntityModel, Query, RowSet, Where};
+
+/// 用例共用同一张表（每个用例开头清理并重建），必须串行。
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 专用测试模型（表名统一 `rcode_sr_` 前缀）
+const MODEL: &str = r#"<EntityModel><Tables>
+  <Table Name="SrTestItem" TableName="rcode_sr_item" Description="SurrealDB 驱动测试明细">
+    <Columns>
+      <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
+      <Column Name="Code" DataType="String" Length="50" />
+      <Column Name="Amount" DataType="Decimal" Precision="18" Scale="4" Nullable="True" />
+      <Column Name="CreateTime" DataType="DateTime" Nullable="True" />
+      <Column Name="Flag" DataType="Boolean" />
+    </Columns>
+    <Indexes>
+      <Index Columns="Code" Unique="True" />
+    </Indexes>
+  </Table>
+</Tables></EntityModel>"#;
+
+/// 向量 + 全文 + HNSW 模型
+const VECTOR_MODEL: &str = r#"<EntityModel><Tables>
+  <Table Name="SrDoc" TableName="rcode_sr_doc">
+    <Columns>
+      <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
+      <Column Name="Body" DataType="String" Length="200" Nullable="True" />
+      <Column Name="Emb" DataType="Vector" Length="4" VectorType="FLOAT16" Nullable="True" />
+    </Columns>
+    <Indexes>
+      <Index Name="ix_sr_doc_body_ft" Columns="Body" Type="FullText" />
+      <Index Name="ix_sr_doc_emb_hnsw" Columns="Emb" Type="HNSW" Metric="Cosine" M="8" EfConstruction="64" />
+    </Indexes>
+  </Table>
+</Tables></EntityModel>"#;
+
+fn connection_string() -> Option<String> {
+    std::env::var("RCODE_SURREAL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn open(xml: &str) -> Dal {
+    let conn = connection_string().expect("调用方应先检查环境变量");
+    Dal::open_with_model(&conn, EntityModel::parse(xml).unwrap()).unwrap()
+}
+
+fn cleanup(dal: &Dal, tables: &[&str]) {
+    if let Ok(mut session) = dal.open_session() {
+        for t in tables {
+            let _ = session.execute(&format!("REMOVE TABLE IF EXISTS {t}"), &[]);
+        }
+    }
+}
+
+fn cell_text(set: &RowSet, row: usize, column: &str) -> String {
+    set.rows
+        .get(row)
+        .and_then(|r| r.get_by_name(column))
+        .map(|v| v.to_text())
+        .unwrap_or_default()
+}
+
+/// provider 别名都解析为 `DatabaseKind::SurrealDb`。
+#[test]
+fn surreal_provider_alias_parses() {
+    let Some(conn) = connection_string() else {
+        eprintln!("未设置 RCODE_SURREAL，跳过 SurrealDB 驱动用例");
+        return;
+    };
+    for alias in ["SurrealDB", "surrealdb", "surreal", "sdb"] {
+        let raw = conn
+            .replace("Provider=SurrealDB", &format!("Provider={alias}"))
+            .replace("provider=surreal", &format!("provider={alias}"))
+            .replace("provider=SurrealDB", &format!("provider={alias}"));
+        let dal = Dal::open(&raw).unwrap();
+        assert_eq!(
+            dal.kind(),
+            DatabaseKind::SurrealDb,
+            "provider={alias} 应解析为 SurrealDb"
+        );
+    }
+}
+
+/// 建表（DEFINE TABLE / FIELD / SEQUENCE / INDEX）→ 幂等 → CRUD 全套。
+#[test]
+fn surreal_crud_and_sync_schema() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if connection_string().is_none() {
+        eprintln!("未设置 RCODE_SURREAL，跳过 SurrealDB 驱动用例");
+        return;
+    }
+    let dal = open(MODEL);
+    cleanup(&dal, &["rcode_sr_item"]);
+
+    let report = dal.sync_schema().unwrap();
+    assert!(
+        report.created_tables.iter().any(|t| t == "rcode_sr_item"),
+        "首次同步应建表：{report:?}"
+    );
+    // 二次同步幂等（表已在，不再建索引/加列）
+    let again = dal.sync_schema().unwrap();
+    assert!(again.created_tables.is_empty(), "二次同步不应再建表：{again:?}");
+
+    let mut session = dal.open_session().unwrap();
+    let table = dal.table("SrTestItem").unwrap();
+
+    // INSERT：自增 Id 由 DEFAULT sequence::nextval(…) 生成，从返回记录里回读
+    let id = table
+        .insert(
+            session.as_mut(),
+            &[
+                ("Code", DbValue::Text("SR-0001".into())),
+                // SurrealDB 是 SCHEMAFULL 强类型：decimal 列必须传 Decimal（传 Text 会报
+                // `Couldn't coerce … Expected none | decimal but found '12.5'`）
+                ("Amount", DbValue::Decimal("12.5".parse().unwrap())),
+                ("Flag", DbValue::Bool(true)),
+            ],
+        )
+        .unwrap();
+    assert!(id > 0, "自增 Id 应从 INSERT 返回记录里读到：{id}");
+
+    let row = table
+        .find_by_pk(session.as_mut(), &[DbValue::Int(id)])
+        .unwrap()
+        .expect("按主键应查回一行");
+    assert_eq!(row.get_by_name("Code").and_then(DbValue::as_str), Some("SR-0001"));
+
+    // count
+    let total = table.count(session.as_mut(), None).unwrap();
+    assert_eq!(total, 1, "count 应为 1");
+
+    // query（ORDER BY + LIMIT）
+    let mut q = Query::new();
+    q.select = vec!["Id".into(), "Code".into()];
+    q.limit = Some(10);
+    let set = table.query(session.as_mut(), &q).unwrap();
+    assert_eq!(set.len(), 1);
+    assert_eq!(cell_text(&set, 0, "Code"), "SR-0001");
+
+    // update_where
+    let mut filter = Where::new();
+    filter = filter.eq("Code", DbValue::Text("SR-0001".into()));
+    let n = table
+        .update_where(
+            session.as_mut(),
+            &[("Code", DbValue::Text("SR-0002".into()))],
+            &filter,
+        )
+        .unwrap();
+    assert_eq!(n, 1, "update_where 应改 1 行");
+
+    // 唯一索引：同 Code 再插一条应失败
+    let dup = table.insert(
+        session.as_mut(),
+        &[("Code", DbValue::Text("SR-0002".into())), ("Flag", DbValue::Bool(false))],
+    );
+    assert!(dup.is_err(), "唯一索引应拦住重复 Code：{dup:?}");
+
+    // delete_where
+    let mut del = Where::new();
+    del = del.eq("Code", DbValue::Text("SR-0002".into()));
+    let dn = table.delete_where(session.as_mut(), &del).unwrap();
+    assert_eq!(dn, 1, "delete_where 应删 1 行");
+    assert_eq!(table.count(session.as_mut(), None).unwrap(), 0);
+
+    cleanup(&dal, &["rcode_sr_item"]);
+}
+
+/// 向量列 + HNSW / FULLTEXT：DDL 能建、`INFO FOR TABLE` 读得回、反向工程读得出。
+#[test]
+fn surreal_vector_and_fulltext_index() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if connection_string().is_none() {
+        eprintln!("未设置 RCODE_SURREAL，跳过 SurrealDB 驱动用例");
+        return;
+    }
+    let dal = open(VECTOR_MODEL);
+    cleanup(&dal, &["rcode_sr_doc"]);
+
+    let report = dal.sync_schema().unwrap();
+    assert!(report.created_tables.iter().any(|t| t == "rcode_sr_doc"));
+
+    let mut session = dal.open_session().unwrap();
+    let info = session
+        .query("INFO FOR TABLE rcode_sr_doc", &[])
+        .unwrap();
+    let row = info.rows.first().expect("INFO FOR TABLE 应有一行");
+    let indexes = row.get_by_name("indexes").map(DbValue::to_text).unwrap_or_default();
+    assert!(
+        indexes.contains("ix_sr_doc_body_ft") && indexes.contains("FULLTEXT"),
+        "应有 FULLTEXT 索引：{indexes}"
+    );
+    assert!(
+        indexes.contains("ix_sr_doc_emb_hnsw") && indexes.contains("HNSW"),
+        "应有 HNSW 索引：{indexes}"
+    );
+    let fields = row.get_by_name("fields").map(DbValue::to_text).unwrap_or_default();
+    assert!(fields.contains("array<float"), "Emb 列应为 array<float, N>：{fields}");
+
+    // 插一条向量并 KNN 查回来（`<|1, COSINE|>` 算子）
+    let table = dal.table("SrDoc").unwrap();
+    let _ = table
+        .insert(
+            session.as_mut(),
+            &[
+                ("Body", DbValue::Text("hello surreal".into())),
+                ("Emb", DbValue::Text("[1,0,0,0]".into())),
+            ],
+        )
+        .unwrap();
+    let knn = session
+        .query(
+            "SELECT * FROM rcode_sr_doc WHERE Emb <|1, COSINE|> [1,0,0,0]",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(knn.len(), 1, "KNN 应查回 1 条：{:?}", knn.rows.len());
+
+    // 反向工程：表/列/索引都能读回
+    let tables = dal.read_tables(session.as_mut()).unwrap();
+    let doc = tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case("rcode_sr_doc"))
+        .expect("反向工程应读回 rcode_sr_doc");
+    let emb = doc
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case("Emb"))
+        .expect("应读回 Emb 列");
+    assert_eq!(emb.data_type, pek_rcode::DataType::Vector);
+    assert_eq!(emb.length, 4);
+
+    cleanup(&dal, &["rcode_sr_doc"]);
+}

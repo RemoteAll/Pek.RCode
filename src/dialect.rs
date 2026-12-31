@@ -62,11 +62,13 @@ pub enum DatabaseKind {
     Iris,
     /// Microsoft Access（JET/ACE）
     Access,
+    /// SurrealDB（SurrealQL 原生驱动：HTTP `/sql`；多模型文档/图/向量库）
+    SurrealDb,
 }
 
 impl DatabaseKind {
     /// 全部已建模的数据库类型。
-    pub const ALL: [DatabaseKind; 19] = [
+    pub const ALL: [DatabaseKind; 20] = [
         DatabaseKind::Sqlite,
         DatabaseKind::MySql,
         DatabaseKind::SqlServer,
@@ -86,6 +88,7 @@ impl DatabaseKind {
         DatabaseKind::DaMeng,
         DatabaseKind::Iris,
         DatabaseKind::Access,
+        DatabaseKind::SurrealDb,
     ];
 
     /// 是否 PostgreSQL 协议族（含国产 PG 系：KingBase / HighGo / VastBase）。
@@ -138,6 +141,7 @@ impl DatabaseKind {
             DatabaseKind::DaMeng => "DaMeng",
             DatabaseKind::Iris => "IRIS",
             DatabaseKind::Access => "Access",
+            DatabaseKind::SurrealDb => "SurrealDB",
         }
     }
 
@@ -189,6 +193,7 @@ impl DatabaseKind {
                 | DatabaseKind::VastBase
                 | DatabaseKind::SqlServer
                 | DatabaseKind::DuckDb
+                | DatabaseKind::SurrealDb
         )
     }
 
@@ -268,6 +273,8 @@ impl DatabaseKind {
             "dameng" | "dm" => Ok(DatabaseKind::DaMeng),
             "iris" | "iris.data.irisclient" => Ok(DatabaseKind::Iris),
             "access" | "microsoft.jet.oledb" | "oledb" | "ace" => Ok(DatabaseKind::Access),
+            // SurrealDB：SurrealQL 原生驱动（HTTP `/sql`），非 SQL 方言
+            "surrealdb" | "surreal" | "sdb" => Ok(DatabaseKind::SurrealDb),
             // network 为远程驱动：类型需登录远端探明，由 `Dal::open` 优先处理（见 crate::network）
             "network" | "net" => Err(Error::Unsupported(
                 "provider=network 的类型需登录远端探明：请通过 Dal::open 打开连接串（见 crate::network）"
@@ -328,6 +335,7 @@ impl DatabaseKind {
             "iris" => Ok(DatabaseKind::Iris),
             "access" => Ok(DatabaseKind::Access),
             "mongodb" | "mongo" => Ok(DatabaseKind::MongoDb),
+            "surrealdb" | "surreal" | "sdb" => Ok(DatabaseKind::SurrealDb),
             "network" | "net" => Err(Error::Unsupported(
                 "远端类型仍为 network（不支持多级转发）".into(),
             )),
@@ -342,7 +350,10 @@ impl DatabaseKind {
     pub fn quote(&self, ident: &str) -> String {
         // 内部引号统一双写转义，避免标识符注入
         match self {
-            DatabaseKind::MySql | DatabaseKind::ClickHouse | DatabaseKind::TDengine => {
+            DatabaseKind::MySql
+            | DatabaseKind::ClickHouse
+            | DatabaseKind::TDengine
+            | DatabaseKind::SurrealDb => {
                 format!("`{}`", ident.replace('`', "``"))
             }
             DatabaseKind::SqlServer | DatabaseKind::Access => {
@@ -373,9 +384,10 @@ impl DatabaseKind {
     /// 供 SQL 拼接热路径使用（如 CAS 的 `expected` 条件）：每列省一次堆分配。
     pub(crate) fn push_quoted(&self, out: &mut String, ident: &str) {
         let (open, close, escape) = match self {
-            DatabaseKind::MySql | DatabaseKind::ClickHouse | DatabaseKind::TDengine => {
-                ('`', '`', '`')
-            }
+            DatabaseKind::MySql
+            | DatabaseKind::ClickHouse
+            | DatabaseKind::TDengine
+            | DatabaseKind::SurrealDb => ('`', '`', '`'),
             DatabaseKind::SqlServer | DatabaseKind::Access => ('[', ']', ']'),
             _ => ('"', '"', '"'),
         };
@@ -437,6 +449,8 @@ impl DatabaseKind {
             | DatabaseKind::TDengine
             | DatabaseKind::InfluxDb
             | DatabaseKind::MongoDb => None,
+            // SurrealDB：无内联自增属性，自增列用 `DEFINE SEQUENCE` + 字段 `DEFAULT sequence::nextval(...)`
+            DatabaseKind::SurrealDb => None,
         }
     }
 
@@ -494,6 +508,9 @@ impl DatabaseKind {
             | DatabaseKind::TDengine
             | DatabaseKind::InfluxDb
             | DatabaseKind::MongoDb => "（无自增主键）",
+            // SurrealDB：自增加值由客户端插入时从返回的记录里回读（`insert_and_get_identity`），
+            // 不存在「查询最近一次自增值」的 SQL；此处仅作诊断文本
+            DatabaseKind::SurrealDb => "（SurrealDB：自增列用 DEFINE SEQUENCE + sequence::nextval）",
         }
     }
 
@@ -843,6 +860,30 @@ impl DatabaseKind {
                 DataType::Json => "MEMO".into(),
                 DataType::Vector => "MEMO".into(),
             },
+            // SurrealDB（SurrealQL）：文档-图-向量多模型库的类型系统；可空列用 `option<T>`
+            DatabaseKind::SurrealDb => {
+                let base = match t {
+                    DataType::Boolean => "bool",
+                    DataType::Byte | DataType::Int16 | DataType::Int32 | DataType::Int64 => "int",
+                    DataType::Single | DataType::Double => "float",
+                    DataType::Decimal => "decimal",
+                    DataType::String => "string",
+                    DataType::DateTime => "datetime",
+                    DataType::Binary => "bytes",
+                    DataType::Json => "object",
+                    DataType::Vector => "",
+                };
+                let base = if t == DataType::Vector {
+                    surreal_vector_type(col)
+                } else {
+                    base.to_string()
+                };
+                if col.nullable {
+                    format!("option<{base}>")
+                } else {
+                    base
+                }
+            }
         }
     }
 
@@ -879,6 +920,10 @@ impl DatabaseKind {
     /// <param name="idx">索引定义</param>
     /// <returns>CREATE INDEX 语句</returns>
     pub fn create_index_sql(&self, table: &TableMeta, idx: &IndexMeta) -> Option<String> {
+        // SurrealDB（SurrealQL）：`DEFINE INDEX … ON TABLE … FIELDS …`（语法与 SQL 完全不同）
+        if *self == DatabaseKind::SurrealDb {
+            return self.create_surreal_index_sql(table, idx);
+        }
         if let Some(expr) = idx.expression.as_deref() {
             let expr = expr.trim();
             // 只能用计算列建模的库（SQL Server），以及列式/时序库：不生成表达式索引
@@ -1040,6 +1085,111 @@ impl DatabaseKind {
         sql
     }
 
+    /// SurrealDB（SurrealQL）建表 DDL：`DEFINE TABLE` + 每列 `DEFINE FIELD` + 自增 `DEFINE SEQUENCE` + 索引。
+    ///
+    /// - 表为 `SCHEMAFULL`（字段由模型定义，未定义字段被拒）；
+    /// - 可空列类型用 `option<T>`（SurrealQL 里「没有值」是 `NONE`，不等于 SQL 的 NULL）；
+    /// - 自增列：`DEFINE SEQUENCE IF NOT EXISTS` + 字段 `DEFAULT sequence::nextval('seq_…')`；
+    /// - 索引复用 [`DatabaseKind::create_index_sql`] 的 SurrealQL 分支。
+    fn create_surreal_table_sql(&self, table: &TableMeta) -> Vec<String> {
+        let tname = table.effective_table_name();
+        let qt = self.quote(tname);
+        let mut out: Vec<String> = Vec::with_capacity(table.columns.len() + table.indexes.len() + 2);
+        out.push(format!("DEFINE TABLE IF NOT EXISTS {qt} SCHEMAFULL"));
+        for col in &table.columns {
+            let cname = table.effective_column_name(col);
+            let qc = self.quote(cname);
+            let mut stmt = format!(
+                "DEFINE FIELD IF NOT EXISTS {qc} ON TABLE {qt} TYPE {}",
+                self.field_type(col)
+            );
+            if col.identity {
+                let seq = surreal_identity_sequence(tname, cname);
+                out.push(format!(
+                    "DEFINE SEQUENCE IF NOT EXISTS {} BATCH 1 START 1",
+                    self.quote(&seq)
+                ));
+                stmt.push_str(&format!(" DEFAULT sequence::nextval('{seq}')"));
+            } else if let Some(default) = column_default_sql(self, col) {
+                stmt.push_str(&format!(" DEFAULT {default}"));
+            }
+            out.push(stmt);
+        }
+        for idx in &table.indexes {
+            if let Some(sql) = self.create_index_sql(table, idx) {
+                out.push(sql);
+            }
+        }
+        out
+    }
+
+    /// SurrealDB（SurrealQL）索引 DDL：
+    /// `DEFINE INDEX IF NOT EXISTS 名 ON TABLE 表 FIELDS 列… [UNIQUE] [HNSW …|FULLTEXT ANALYZER …]`。
+    ///
+    /// - 向量索引只有 HNSW（SurrealDB 没有 IVF）→ `IVF` 一律按 HNSW 生成；
+    /// - 全文索引必须带 `ANALYZER`（缺省用内置的 `ascii`）；
+    /// - 维度取列 `Length`（向量索引必须给维度）。
+    fn create_surreal_index_sql(&self, table: &TableMeta, idx: &IndexMeta) -> Option<String> {
+        if idx.columns.is_empty() {
+            return None;
+        }
+        let name = self.quote(&self.index_name(table, idx));
+        let qt = self.quote(table.effective_table_name());
+        let fields: Vec<String> = idx
+            .columns
+            .iter()
+            .map(|c| match table.column(c) {
+                Some(col) => self.quote(table.effective_column_name(col)),
+                None => self.quote(c),
+            })
+            .collect();
+        let mut sql = format!(
+            "DEFINE INDEX IF NOT EXISTS {name} ON TABLE {qt} FIELDS {}",
+            fields.join(", ")
+        );
+        match idx.method {
+            IndexMethod::FullText => {
+                sql.push_str(" FULLTEXT ANALYZER ascii");
+            }
+            IndexMethod::Hnsw | IndexMethod::Ivf => {
+                let dim = idx
+                    .columns
+                    .first()
+                    .and_then(|c| table.column(c))
+                    .map(|col| col.length)
+                    .filter(|n| *n > 0)
+                    .unwrap_or(1);
+                sql.push_str(&format!(" HNSW DIMENSION {dim}"));
+                if let Some(metric) = idx
+                    .metric
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
+                    sql.push_str(&format!(" DIST {}", surreal_distance(metric)));
+                }
+                if let Some(m) = idx.m {
+                    sql.push_str(&format!(" M {m}"));
+                }
+                if let Some(ef) = idx.ef_construction {
+                    sql.push_str(&format!(" EFC {ef}"));
+                }
+            }
+            IndexMethod::BTree => {}
+        }
+        if idx.unique && idx.method != IndexMethod::FullText {
+            sql.push_str(" UNIQUE");
+        }
+        // SurrealDB 4.x **没有内置 analyzer**（实测 `ANALYZER ascii` 报 `The analyzer 'ascii' does not exist`）：
+        // 全文索引前先 `DEFINE ANALYZER IF NOT EXISTS`（幂等；两条语句一次请求发过去）
+        if idx.method == IndexMethod::FullText {
+            return Some(format!(
+                "DEFINE ANALYZER IF NOT EXISTS ascii TOKENIZERS class FILTERS lowercase; {sql}"
+            ));
+        }
+        Some(sql)
+    }
+
     /// 生成删除索引的语句（`Full` 档专用；`None` 表示该数据库不支持独立删索引）。
     /// <param name="index_name">索引名</param>
     /// <param name="table_name">所属表（MySQL/SQL Server 语法需要）</param>
@@ -1057,6 +1207,9 @@ impl DatabaseKind {
             }
             // 列式/时序库的索引为表内定义：不支持独立删索引
             DatabaseKind::ClickHouse | DatabaseKind::TDengine => None,
+            // SurrealQL：`REMOVE INDEX IF EXISTS 索引 ON TABLE 表`（必须带表名）
+            DatabaseKind::SurrealDb => table_name
+                .map(|t| format!("REMOVE INDEX IF EXISTS {name} ON TABLE {}", self.quote(t))),
             _ => Some(format!("Drop Index {name}")),
         }
     }
@@ -1071,6 +1224,8 @@ impl DatabaseKind {
         match self {
             // 文档库与 Access（JET/ACE）不支持列级删除
             DatabaseKind::MongoDb | DatabaseKind::InfluxDb | DatabaseKind::Access => None,
+            // SurrealQL：`REMOVE FIELD IF EXISTS 列 ON TABLE 表`
+            DatabaseKind::SurrealDb => Some(format!("REMOVE FIELD IF EXISTS {c} ON TABLE {t}")),
             // 其余统一 `Alter Table 表 Drop Column 列`
             _ => Some(format!("Alter Table {t} Drop Column {c}")),
         }
@@ -1080,6 +1235,9 @@ impl DatabaseKind {
     /// <param name="table_name">表名</param>
     /// <returns>DROP TABLE 语句</returns>
     pub fn drop_table_sql(&self, table_name: &str) -> String {
+        if *self == DatabaseKind::SurrealDb {
+            return format!("REMOVE TABLE IF EXISTS {}", self.quote(table_name));
+        }
         format!("Drop Table {}", self.quote(table_name))
     }
 
@@ -1157,6 +1315,11 @@ impl DatabaseKind {
             | DatabaseKind::DuckDb => {
                 Some(format!("ALTER TABLE {t} ALTER COLUMN {c} TYPE {ty}"))
             }
+            // SurrealQL：`DEFINE FIELD OVERWRITE 列 ON TABLE 表 TYPE …`（改类型即重定义字段）
+            DatabaseKind::SurrealDb => Some(format!(
+                "DEFINE FIELD OVERWRITE {c} ON TABLE {t} TYPE {}",
+                self.field_type(col)
+            )),
             // SQLite（需重建表）、Firebird、Access、文档库：不支持直接改列
             _ => None,
         }
@@ -1220,6 +1383,10 @@ impl DatabaseKind {
         // 时序/文档库无建表 DDL（measurement/collection 写入时自动创建）
         if !self.supports_ddl() {
             return Vec::new();
+        }
+        // SurrealDB（SurrealQL）：DEFINE TABLE / FIELD / SEQUENCE / INDEX（不是 CREATE TABLE）
+        if *self == DatabaseKind::SurrealDb {
+            return self.create_surreal_table_sql(table);
         }
 
         let tname = table.effective_table_name();
@@ -1368,6 +1535,13 @@ impl DatabaseKind {
     pub fn add_column_sql(&self, table: &TableMeta, col: &ColumnMeta) -> String {
         let tname = self.quote(table.effective_table_name());
         let cname = self.quote(table.effective_column_name(col));
+        // SurrealQL：字段是「定义出来的」，加列即 DEFINE FIELD
+        if *self == DatabaseKind::SurrealDb {
+            return format!(
+                "DEFINE FIELD IF NOT EXISTS {cname} ON TABLE {tname} TYPE {}",
+                self.field_type(col)
+            );
+        }
         // 自增列在部分方言中需要改写类型（PostgreSQL 的 serial/serial8、Access 的 COUNTER）
         let type_name = self
             .identity_type(col)
@@ -1457,6 +1631,16 @@ impl DatabaseKind {
                     s.push_str(order_sql);
                 }
                 let _ = write!(s, " OFFSET {offset} ROWS FETCH NEXT {size} ROWS ONLY");
+                s
+            }
+            // SurrealQL：`SELECT … START n LIMIT m`
+            DatabaseKind::SurrealDb => {
+                s.push_str(sql);
+                if !order_sql.is_empty() {
+                    s.push(' ');
+                    s.push_str(order_sql);
+                }
+                let _ = write!(s, " START {offset} LIMIT {size}");
                 s
             }
             DatabaseKind::Oracle => {
@@ -1629,6 +1813,37 @@ fn sqlserver_row_number_paging(sql: &str, order_sql: &str, offset: usize, size: 
     )
 }
 
+/// SurrealDB 向量列类型：`array<float, N>`（`N` = `Length` 维度）；未给维度时为 `array<float>`。
+fn surreal_vector_type(col: &ColumnMeta) -> String {
+    if col.length > 0 {
+        format!("array<float, {}>", col.length)
+    } else {
+        "array<float>".to_string()
+    }
+}
+
+/// SurrealDB 自增序列名（`seq_{表名}_{列名}`，由 `sequence::nextval('…')` 引用）。
+pub fn surreal_identity_sequence(table_name: &str, column_name: &str) -> String {
+    format!("seq_{table_name}_{column_name}")
+}
+
+/// 向量距离度量：模型写法（`Cosine`/`L2`/`Dot`/…）→ SurrealQL `DIST` 关键字。
+fn surreal_distance(metric: &str) -> String {
+    match metric.trim().to_ascii_lowercase().as_str() {
+        "cosine" => "COSINE".into(),
+        "l2" | "euclidean" | "l2_distance" => "EUCLIDEAN".into(),
+        "dot" | "inner_product" | "ip" => "INNER_PRODUCT".into(),
+        "hamming" => "HAMMING".into(),
+        "jaccard" => "JACCARD".into(),
+        "manhattan" | "l1" => "MANHATTAN".into(),
+        "chebyshev" => "CHEBYSHEV".into(),
+        other => {
+            debug_assert!(false, "未知的向量度量：{other}");
+            "EUCLIDEAN".into()
+        }
+    }
+}
+
 /// Oracle 自增序列名（与 XCode 约定一致：`SEQ_{表名}`）。
 pub fn oracle_identity_sequence(table_name: &str) -> String {
     format!("SEQ_{table_name}")
@@ -1763,6 +1978,23 @@ fn vector_type_sql(col: &ColumnMeta) -> String {
 /// 渲染默认值：数字/布尔直接内联；其余作为字符串字面量（已含引号的按原样处理）。
 fn render_default(kind: &DatabaseKind, default: &str, col: &ColumnMeta) -> String {
     let trimmed = default.trim();
+    // SurrealQL 的字面量与 SQL 不同：布尔 `true/false`、字符串反斜杠转义
+    if *kind == DatabaseKind::SurrealDb {
+        if col.data_type == DataType::Boolean {
+            return if matches!(trimmed.to_ascii_lowercase().as_str(), "true" | "1") {
+                "true".into()
+            } else {
+                "false".into()
+            };
+        }
+        if col.data_type.is_numeric()
+            && trimmed.parse::<f64>().is_ok()
+        {
+            return trimmed.to_string();
+        }
+        let raw = trimmed.trim_matches('\'');
+        return format!("'{}'", raw.replace('\\', "\\\\").replace('\'', "\\'"));
+    }
     if col.data_type.is_numeric() && trimmed.parse::<f64>().is_ok() {
         return trimmed.to_string();
     }

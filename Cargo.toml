@@ -93,6 +93,7 @@ all-drivers = [
     "driver-hana",
     "driver-mongodb",
     "driver-odbc",
+    "driver-surreal",
 ]
 # MySQL / MariaDB / NovaDb（纯 Rust 驱动）
 driver-mysql = ["dep:mysql"]
@@ -121,6 +122,8 @@ driver-hana = ["dep:hdbconnect"]
 driver-mongodb = ["dep:mongodb", "dep:futures-util"]
 # ODBC 桥（DB2 / 达梦 / IRIS / Access）
 driver-odbc = ["dep:odbc-api"]
+# SurrealDB（SurrealQL 原生驱动：HTTP `/sql`，无额外依赖）
+driver-surreal = []
 # ODBC 内置 unixODBC 静态库（面向 linux-gnu 交叉构建）：musl 静态二进制的 dlopen 是桩函数
 # （"Dynamic loading not supported"），而 ODBC 驱动管理器运行时必须 dlopen 厂商驱动，
 # 故 odbc 只能构建为 glibc 目标（glibc 动态二进制 + 内置 unixODBC，除厂商驱动外无系统依赖）。

@@ -155,6 +155,8 @@ pub mod sqlbuild;
 pub mod sqlite;
 pub mod statistics;
 pub mod store;
+#[cfg(feature = "driver-surreal")]
+pub mod surreal;
 #[cfg(feature = "driver-tdengine")]
 pub mod tdengine;
 pub mod transaction;

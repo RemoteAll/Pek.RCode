@@ -601,7 +601,8 @@ fn limit_suffix(kind: DatabaseKind, top: usize) -> Option<String> {
         | DatabaseKind::ClickHouse
         | DatabaseKind::Hana
         | DatabaseKind::DaMeng
-        | DatabaseKind::Iris => format!(" LIMIT {top}"),
+        | DatabaseKind::Iris
+        | DatabaseKind::SurrealDb => format!(" LIMIT {top}"),
         DatabaseKind::SqlServer => format!(" OFFSET 0 ROWS FETCH NEXT {top} ROWS ONLY"),
         DatabaseKind::Oracle | DatabaseKind::Db2 => format!(" FETCH FIRST {top} ROWS ONLY"),
         DatabaseKind::Firebird => format!(" ROWS {top}"),
