@@ -254,3 +254,61 @@ fn surreal_vector_and_fulltext_index() {
 
     cleanup(&dal, &["rcode_sr_doc"]);
 }
+
+/// **WebSocket `/rpc` 专属能力**：真交互事务（HTTP `/sql` 每个请求独立，做不到）。
+///
+/// 守两件事：`begin → 写 → rollback` 后查不到；`begin → 写 → commit` 后查得到。
+/// 注：连接串写 `Transport=http` 时本用例会失败（HTTP 路径的 begin/commit 是空操作），
+/// 属于预期——本用例就是用来证明「默认走 WS」这件事真的生效了。
+#[test]
+fn surreal_websocket_transaction_commit_and_rollback() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if connection_string().is_none() {
+        eprintln!("未设置 RCODE_SURREAL，跳过 SurrealDB 驱动用例");
+        return;
+    }
+    let conn = connection_string().unwrap();
+    assert!(
+        !conn.to_ascii_lowercase().contains("transport=http"),
+        "本用例验证 WebSocket 事务，连接串不能强制 Transport=http"
+    );
+    let dal = open(MODEL);
+    cleanup(&dal, &["rcode_sr_tx"]);
+    let mut session = dal.open_session().unwrap();
+    session
+        .execute("DEFINE TABLE IF NOT EXISTS rcode_sr_tx SCHEMALESS", &[])
+        .unwrap();
+
+    // 回滚：插入后 rollback → 查不到
+    session.begin().unwrap();
+    session
+        .execute("INSERT INTO rcode_sr_tx { K: 'rolled' }", &[])
+        .unwrap();
+    let during = session
+        .query("SELECT * FROM rcode_sr_tx", &[])
+        .unwrap();
+    assert_eq!(
+        during.len(),
+        1,
+        "事务内应看到自己写的记录（否则不是真事务）"
+    );
+    session.rollback().unwrap();
+    let after_rollback = session
+        .query("SELECT * FROM rcode_sr_tx", &[])
+        .unwrap();
+    assert_eq!(after_rollback.len(), 0, "回滚后不应看到记录");
+
+    // 提交：插入后 commit → 查得到
+    session.begin().unwrap();
+    session
+        .execute("INSERT INTO rcode_sr_tx { K: 'kept' }", &[])
+        .unwrap();
+    session.commit().unwrap();
+    let after_commit = session
+        .query("SELECT * FROM rcode_sr_tx", &[])
+        .unwrap();
+    assert_eq!(after_commit.len(), 1, "提交后应查得到记录");
+
+    drop(session);
+    cleanup(&dal, &["rcode_sr_tx"]);
+}

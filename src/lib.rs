@@ -157,6 +157,8 @@ pub mod statistics;
 pub mod store;
 #[cfg(feature = "driver-surreal")]
 pub mod surreal;
+#[cfg(feature = "driver-surreal")]
+pub mod surreal_ws;
 #[cfg(feature = "driver-tdengine")]
 pub mod tdengine;
 pub mod transaction;

@@ -138,12 +138,26 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// 构建带全局超时的 HTTP 客户端（错误体由调用方读取，便于得出可读错误信息）。
+///
+/// **按超时值分桶缓存复用**：`ureq::Agent` 内部持有连接池（HTTP keep-alive），每次调用新建
+/// Agent 会退化成「每个请求重新 TCP（+ TLS）握手」，高并发 HTTP 型驱动（SurrealDB / ClickHouse /
+/// TDengine / InfluxDB）下吞吐会明显下降。Agent 本身是 Arc 克隆（ureq 3.4 `#[derive(Clone)]`），
+/// 取用几乎零成本。
 fn agent(timeout: Duration) -> ureq::Agent {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(Duration, ureq::Agent)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, agent)) = guard.iter().find(|(t, _)| *t == timeout) {
+        return agent.clone();
+    }
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .build();
-    ureq::Agent::new_with_config(config)
+    let agent = ureq::Agent::new_with_config(config);
+    guard.push((timeout, agent.clone()));
+    agent
 }
 
 /// 发送 HTTP 请求（POST 文本），返回响应体文本；非 2xx 时给出带响应体的错误。
@@ -379,6 +393,23 @@ pub fn post_text_headers(
     headers: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<String> {
+    post_text_headers_bearer(url, body, auth, None, headers, timeout)
+}
+
+/// 同 [`post_text_headers`]，但可用 **Bearer 令牌**鉴权（`token` 为 `Some` 时只用令牌，
+/// 不再发 Basic——`auth` 被忽略）。
+///
+/// SurrealDB 的 HTTP `/sql` 用 Basic 时**每个请求都要跑一次 argon2**
+/// （`surrealdb/core/src/iam/verify.rs` 的 `verify_pass`，默认 m=19 MiB / t=2，且同步阻塞
+/// 工作线程）；换成 `/signin` 换来的 JWT 后每请求只验签，高并发下这是最大的开销项。
+pub fn post_text_headers_bearer(
+    url: &str,
+    body: &str,
+    auth: Option<(&str, &str)>,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<String> {
     let agent = agent(timeout);
     let mut request = agent
         .post(url)
@@ -387,9 +418,11 @@ pub fn post_text_headers(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    if let Some((user, password)) = auth {
-        let token = base64_encode(format!("{user}:{password}").as_bytes());
-        request = request.header("Authorization", &format!("Basic {token}"));
+    if let Some(token) = token {
+        request = request.header("Authorization", &format!("Bearer {token}"));
+    } else if let Some((user, password)) = auth {
+        let basic = base64_encode(format!("{user}:{password}").as_bytes());
+        request = request.header("Authorization", &format!("Basic {basic}"));
     }
     let mut response = request
         .send(body)

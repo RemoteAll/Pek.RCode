@@ -48,6 +48,15 @@ pub const MYSQL_INSERT_BATCH_SIZE: usize = 500;
 /// 默认批量删除批大小（对应 C# `EntityExtension.Delete(list)` 的 1000/批）。
 pub const DEFAULT_DELETE_BATCH_SIZE: usize = 1_000;
 
+/// SurrealDB 批量写入批大小。
+///
+/// 实测（SurrealDB 4.1.0-nightly，127.0.0.1:47800）：`POST /sql` 请求体上限默认 **1 MiB**
+/// （`SURREAL_HTTP_MAX_SQL_BODY_SIZE`，`surrealdb/server/src/cnf/mod.rs` 默认 `1 << 20`）：
+/// 1023 KiB（1113 条语句）→ 200，1099 KiB（1195 条）→ `HTTP 413 length limit exceeded`。
+/// 1 KiB/行时 500 行 ≈ 512 KB 稳过，而 C# 同口径的 5000 行（`DEFAULT_INSERT_BATCH_SIZE`）≈ 5 MB 必 413。
+/// 同 MySQL 结论：批太大反而因单语句序列化/解析反超变慢。
+pub const SURREAL_INSERT_BATCH_SIZE: usize = 500;
+
 /// 默认**分批删除**批大小（对应 C# `EntityPersistence.Delete(...)` 的 `GetBatchSize(10_000)`）。
 pub const DEFAULT_DELETE_WHERE_BATCH_SIZE: usize = 10_000;
 
@@ -57,10 +66,12 @@ pub const DEFAULT_BATCH_INTERVAL_MS: u64 = 100;
 /// 批量写入的默认批大小（按方言；显式传 `Some(n)` 时以调用方为准）。
 ///
 /// - MySQL/MariaDB：`500`（实测最优，见 [`MYSQL_INSERT_BATCH_SIZE`]）；
+/// - SurrealDB：`500`（`/sql` 请求体上限 1 MiB，见 [`SURREAL_INSERT_BATCH_SIZE`]）；
 /// - 其余方言：`5000`（对齐 C# `DAL.GetBatchSize()`）。
 pub fn default_insert_batch_size(kind: crate::dialect::DatabaseKind) -> usize {
     match kind {
         crate::dialect::DatabaseKind::MySql => MYSQL_INSERT_BATCH_SIZE,
+        crate::dialect::DatabaseKind::SurrealDb => SURREAL_INSERT_BATCH_SIZE,
         _ => DEFAULT_INSERT_BATCH_SIZE,
     }
 }

@@ -3,7 +3,12 @@
 //! SurrealDB 不是 MySQL 协议库：它的原生语言是 SurrealQL（多模型：文档 / 图 / 向量 / 全文）。
 //! 本驱动直接把 ORM 生成的语句当 **SurrealQL** 发送（不是 SQL 子集翻译）：
 //!
-//! - 连接：`http://host:port/sql`，请求头 `surreal-ns` / `surreal-db`，Basic 认证（默认 root/root）；
+//! - 连接：**首选 WebSocket `/rpc`**（官方 SDK 默认引擎，连接级 `signin` 会话 + 128 MiB 单帧 +
+//!   真交互事务，见 [`crate::surreal_ws`]）；WS 握手/建连失败时**自动回退 HTTP `/sql`**，
+//!   连接串写 `Transport=http` 可强制只走 HTTP；
+//!   HTTP 路径的鉴权也是先 `POST /signin` 换 JWT 再 `Authorization: Bearer`
+//!   （HTTP `/sql` 用 Basic 时每个请求都要跑一次 argon2：`surrealdb/core/src/iam/verify.rs`
+//!   的 `verify_pass`，默认 m=19 MiB / t=2 且同步阻塞工作线程；401 时自动重换一次，换不到退 Basic）；
 //!   `GET /version` 返回形如 `surrealdb-4.1.0-nightly-...` 的版本串；
 //! - 参数：HTTP 接口没有绑定参数协议 → [`crate::http::inline_params`] 内联为 SurrealQL 字面量
 //!   （`LiteralStyle::Surreal`，值全部来自 `DbValue` 并严格转义）；
@@ -12,12 +17,20 @@
 //! - 自增主键：SurrealDB 没有 MySQL 式自增；建表时自增列用
 //!   `DEFINE SEQUENCE` + 字段 `DEFAULT sequence::nextval('seq_…')`，
 //!   `INSERT` 返回被插入的记录 → [`SqlSession::insert_and_get_identity`] 从返回记录里回读 `Id`；
-//! - 事务：HTTP `/sql` 每个请求独立执行；`begin/commit/rollback` 为占位（无跨请求事务）。
-//!   需要真事务时请把 `BEGIN TRANSACTION; …; COMMIT TRANSACTION;` 放进同一个请求（`Session::query`）。
+//! - 事务：WS 路径是真交互事务（`begin` → 请求带 `txn` → `commit` / `cancel`）；
+//!   HTTP 路径每个请求独立，`begin/commit/rollback` 为占位。需要 HTTP 下的事务时请把
+//!   `BEGIN TRANSACTION; …; COMMIT TRANSACTION;` 放进同一个请求（`Session::query`）。
 //!
-//! 线程模型：同步阻塞（`ureq`），与其它 HTTP 型驱动（ClickHouse / TDengine / InfluxDB）一致。
+//! - **批量大小**：`POST /sql` 的请求体上限默认 **1 MiB**
+//!   （`SURREAL_HTTP_MAX_SQL_BODY_SIZE`，见 `surrealdb/server/src/cnf/mod.rs`）；实测 1023 KiB → 200、
+//!   1099 KiB → `HTTP 413 length limit exceeded`。故批量写入批大小取
+//!   [`crate::batch::SURREAL_INSERT_BATCH_SIZE`]（500 行），不要用默认的 5000。
+//!
+//! 线程模型：同步阻塞（`ureq` + 自写 WebSocket 客户端；HTTP 的 `Agent` 全局复用 → keep-alive），
+//! 与其它 HTTP 型驱动（ClickHouse / TDengine / InfluxDB）一致。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value as Json;
@@ -25,16 +38,37 @@ use serde_json::Value as Json;
 use crate::dal::ConnectionString;
 use crate::dialect::DatabaseKind;
 use crate::error::{Error, Result};
-use crate::http::{LiteralStyle, get_text, inline_params, post_text_headers};
+use crate::http::{LiteralStyle, get_text_auth, inline_params, post_json, post_text_headers_bearer};
 use crate::session::{RowSet, SqlSession};
+use crate::surreal_ws::{WsClient, WsFail};
 use crate::value::DbValue;
 
-/// SurrealDB 会话（HTTP，无连接状态）。
+/// SurrealDB 会话。
 pub struct SurrealSession {
     settings: SurrealSettings,
     /// 是否已在服务端确保 ns/db 存在（SurrealDB 4.x 不再隐式建库：ns/db 不存在时
     /// `INFO FOR DB` / `DEFINE TABLE` 全部报 `NotFound`）。首次请求前补一次 `DEFINE …​ IF NOT EXISTS`。
     ensured: AtomicBool,
+    /// 会话令牌状态（`/signin` 换来的 JWT），见 [`AuthState`]（仅 HTTP 路径用）。
+    auth: Mutex<AuthState>,
+    /// WebSocket `/rpc` 连接状态（默认传输）。
+    ws: Mutex<WsState>,
+}
+
+/// WebSocket 状态：未建连 → 首次调用时建；断连自动重连一次；握手/鉴权失败则永久回退 HTTP。
+#[derive(Default)]
+struct WsState {
+    conn: Option<WsClient>,
+    /// `true` = WebSocket 不可用（已回退 HTTP，不再尝试）
+    disabled: bool,
+}
+
+/// 令牌状态机：`tried == false` 表示还没试过 `/signin`；`token == None && tried` 表示换不到
+/// （账号口令不被 `/signin` 接受）→ 之后一律走 Basic，不再反复探测。
+#[derive(Default)]
+struct AuthState {
+    token: Option<String>,
+    tried: bool,
 }
 
 /// 连接设置。
@@ -42,6 +76,9 @@ pub struct SurrealSession {
 struct SurrealSettings {
     /// 基础 URL（`http://host:port`，不含尾斜杠）
     base_url: String,
+    /// WebSocket 目标（`host`, `port`）；`None` = base_url 是 https（自写 WS 客户端不支持 TLS）
+    /// 或连接串写了 `Transport=http`
+    ws_target: Option<(String, u16)>,
     /// 命名空间（`surreal-ns` 头）
     namespace: String,
     /// 数据库（`surreal-db` 头）
@@ -55,11 +92,13 @@ struct SurrealSettings {
 }
 
 impl SurrealSession {
-    /// 按 XCode 风格连接串打开（HTTP 无状态，设置即全部状态）。
+    /// 按 XCode 风格连接串打开。
     pub fn open(conn_str: &ConnectionString) -> Result<Self> {
         Ok(Self {
             settings: parse_settings(conn_str)?,
             ensured: AtomicBool::new(false),
+            auth: Mutex::new(AuthState::default()),
+            ws: Mutex::new(WsState::default()),
         })
     }
 
@@ -76,41 +115,244 @@ impl SurrealSession {
             quote_ident(&self.settings.namespace),
             quote_ident(&self.settings.database)
         );
-        let results = self.send(&sql)?;
+        let results = self.raw_statements(&sql)?;
         // 失败不致命（可能是无权限建库）；后续语句自己会报错，这里只把错误原样抛给调用方
         let _ = last_ok_result(&results, "确保名字空间/库存在")?;
         self.ensured.store(true, Ordering::Release);
         Ok(())
     }
 
-    /// 直接把语句发到 `/sql` 并解析（不做 ensure、不内联参数）。
-    fn send(&self, sql: &str) -> Result<Vec<StmtResult>> {
-        let text = post_text_headers(
-            &format!("{}/sql", self.settings.base_url),
-            sql,
-            Some((&self.settings.user, &self.settings.password)),
-            &[
-                ("surreal-ns", &self.settings.namespace),
-                ("surreal-db", &self.settings.database),
-            ],
-            self.settings.timeout,
-        )?;
+    /// 发一组语句（不做 ensure、不内联参数）：**WS 优先**，WS 不可用/断开后回退 HTTP `/sql`。
+    fn raw_statements(&self, sql: &str) -> Result<Vec<StmtResult>> {
+        if let Some(outcome) = self.ws_query(sql) {
+            return outcome;
+        }
+        let text = self.post_sql(sql)?;
         parse_statements(&text)
+    }
+
+    /// 走 WebSocket `/rpc` 的 `query`。
+    ///
+    /// 返回 `None` 表示「WS 不可用，调用方改用 HTTP」（没配 WS 目标，或握手/鉴权失败）。
+    fn ws_query(&self, sql: &str) -> Option<Result<Vec<StmtResult>>> {
+        let mut state = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+        if state.disabled {
+            return None;
+        }
+        let settings = &self.settings;
+        let Some((host, port)) = settings.ws_target.clone() else {
+            state.disabled = true;
+            return None;
+        };
+        // 最多两轮：首轮发现断连就重连重试一次
+        for attempt in 0..2 {
+            if state.conn.is_none() {
+                match WsClient::connect(
+                    &host,
+                    port,
+                    &settings.namespace,
+                    &settings.database,
+                    &settings.user,
+                    &settings.password,
+                    settings.timeout,
+                ) {
+                    Ok(conn) => state.conn = Some(conn),
+                    Err(fail) => {
+                        // 建连/鉴权失败：永久回退 HTTP（不反复重试，避免每个请求多一次超时）
+                        state.disabled = true;
+                        eprintln!(
+                            "SurrealDB WebSocket 建连失败，改用 HTTP /sql（后续不再尝试 WS）：{}（{host}:{port} ns={} db={} 用户={}）",
+                            fail.into_error("建连").to_string(),
+                            settings.namespace,
+                            settings.database,
+                            settings.user
+                        );
+                        return None;
+                    }
+                }
+            }
+            let Some(conn) = state.conn.as_mut() else {
+                state.disabled = true;
+                return None;
+            };
+            match conn.call("query", serde_json::json!([sql])) {
+                Ok(value) => return Some(Ok(parse_statements_value(value))),
+                Err(WsFail::Server(err)) => return Some(Err(err)),
+                Err(WsFail::Connection(msg)) => {
+                    state.conn = None;
+                    if attempt == 1 {
+                        // 重连一次仍断：本次请求回退 HTTP（下次再试 WS）
+                        eprintln!(
+                            "SurrealDB WebSocket 调用失败，本次回退 HTTP /sql：{msg}（ns={} db={}）",
+                            settings.namespace, settings.database
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 在 WS 连接上跑一件事（事务控制用）；没连上返回 `Ok(())`（HTTP 路径下 begin/commit 是空操作）。
+    fn ws_control(&self, action: &str) -> Result<()> {
+        let mut state = self.ws.lock().unwrap_or_else(|e| e.into_inner());
+        if state.disabled {
+            return Ok(());
+        }
+        let Some(conn) = state.conn.as_mut() else {
+            return Ok(());
+        };
+        let outcome = match action {
+            "begin" => conn.begin(),
+            "commit" => conn.commit(),
+            _ => conn.rollback(),
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(WsFail::Server(err)) => Err(err),
+            Err(WsFail::Connection(msg)) => {
+                // 连接断了：丢掉连接（事务随之作废），报错给调用方
+                state.conn = None;
+                Err(Error::Db(format!(
+                    "SurrealDB 事务 {action} 失败（WebSocket 连接中断）：{msg}"
+                )))
+            }
+        }
+    }
+
+    /// 发一次 `POST /sql`：优先 Bearer 令牌；令牌被拒（HTTP 401，多为过期）时清掉重换一次。
+    fn post_sql(&self, sql: &str) -> Result<String> {
+        let url = format!("{}/sql", self.settings.base_url);
+        let headers = [
+            ("surreal-ns", self.settings.namespace.as_str()),
+            ("surreal-db", self.settings.database.as_str()),
+        ];
+        let auth = Some((self.settings.user.as_str(), self.settings.password.as_str()));
+        let token = self.bearer();
+        match post_text_headers_bearer(
+            &url,
+            sql,
+            auth,
+            token.as_deref(),
+            &headers,
+            self.settings.timeout,
+        ) {
+            Ok(text) => Ok(text),
+            Err(err) if token.is_some() && is_unauthorized(&err) => {
+                // 令牌过期 / 被吊销：清掉再换一次；仍失败就把错误透传（此时已是 Basic 或新令牌）
+                self.reset_token();
+                let token = self.bearer();
+                post_text_headers_bearer(
+                    &url,
+                    sql,
+                    auth,
+                    token.as_deref(),
+                    &headers,
+                    self.settings.timeout,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 当前可用令牌（首次调用时才去 `/signin`；换不到则返回 `None` 走 Basic）。
+    fn bearer(&self) -> Option<String> {
+        let mut state = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.tried {
+            state.tried = true;
+            state.token = self.signin();
+        }
+        state.token.clone()
+    }
+
+    /// 令牌失效后重置（下一次请求会重新 `/signin`）。
+    fn reset_token(&self) {
+        let mut state = self.auth.lock().unwrap_or_else(|e| e.into_inner());
+        state.token = None;
+        state.tried = false;
+    }
+
+    /// `POST /signin` 换 JWT。按 root → 名字空间级 → 库级 依次尝试（请求体形状不同，见
+    /// [`signin_bodies`]）；三种都不行就返回 `None`，调用方退回 Basic 鉴权。
+    fn signin(&self) -> Option<String> {
+        let url = format!("{}/signin", self.settings.base_url);
+        for body in signin_bodies(&self.settings) {
+            let Ok(text) = post_json(&url, &body, None, self.settings.timeout) else {
+                continue;
+            };
+            if let Some(token) = parse_signin_token(&text) {
+                return Some(token);
+            }
+        }
+        None
     }
 
     /// 执行 SurrealQL 语句文本（先确保 ns/db 存在），返回每条语句的结果。
     fn run(&self, sql: &str) -> Result<Vec<StmtResult>> {
         self.ensure_scope()?;
-        self.send(sql)
+        self.raw_statements(sql)
     }
 
     /// 服务端版本（`GET /version` → `surrealdb-4.1.0-nightly-…`）。
     pub fn server_version(&self) -> Result<String> {
-        get_text(
+        let token = self.bearer();
+        let auth = if token.is_some() {
+            None
+        } else {
+            Some((self.settings.user.as_str(), self.settings.password.as_str()))
+        };
+        get_text_auth(
             &format!("{}/version", self.settings.base_url),
-            Some((&self.settings.user, &self.settings.password)),
+            auth,
+            token.as_deref(),
             self.settings.timeout,
+            None,
         )
+    }
+}
+
+/// 是否 HTTP 401（令牌过期 / 无效）。
+fn is_unauthorized(err: &Error) -> bool {
+    matches!(err, Error::Db(msg) if msg.starts_with("HTTP 401"))
+}
+
+/// `/signin` 的请求体候选（SurrealDB 按 `ns` / `db` 是否出现决定校验 root / 名字空间级 / 库级用户，
+/// 多带一个字段就会按更低一级校验而失败 → 必须逐个形状试）。
+fn signin_bodies(settings: &SurrealSettings) -> Vec<String> {
+    let user = Json::String(settings.user.clone());
+    let pass = Json::String(settings.password.clone());
+    let mut bodies = Vec::with_capacity(3);
+    // root 级：不带 ns / db
+    bodies.push(serde_json::json!({ "user": user, "pass": pass }).to_string());
+    // 名字空间级
+    bodies.push(
+        serde_json::json!({ "user": user, "pass": pass, "ns": settings.namespace }).to_string(),
+    );
+    // 库级
+    bodies.push(
+        serde_json::json!({ "user": user, "pass": pass, "ns": settings.namespace, "db": settings.database })
+            .to_string(),
+    );
+    bodies
+}
+
+/// 解析 `/signin` 响应。
+///
+/// 实测（SurrealDB 4.1.0-nightly）：`POST /signin` 返回
+/// `{"code":200,"details":"Authentication succeeded","token":"<jwt>"}`；
+/// 早期版本直接返回 JWT 字符串，`WITH REFRESH` 的 record 用户返回 `{"access":…,"refresh":…}`
+/// → 三种形状都认（`token` / `access` / 裸字符串）。
+fn parse_signin_token(text: &str) -> Option<String> {
+    let value: Json = serde_json::from_str(text.trim()).ok()?;
+    match value {
+        Json::String(token) if !token.is_empty() => Some(token),
+        Json::Object(map) => ["token", "access"]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(Json::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
     }
 }
 
@@ -125,7 +367,7 @@ pub struct StmtResult {
     pub error: Option<String>,
 }
 
-/// 解析 `/sql` 响应：`[{"status":"OK","result":…}, …]`。
+/// 解析 `/sql`（或 WS `query`）响应：`[{"status":"OK","result":…}, …]`。
 pub fn parse_statements(text: &str) -> Result<Vec<StmtResult>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -133,6 +375,11 @@ pub fn parse_statements(text: &str) -> Result<Vec<StmtResult>> {
     }
     let value: Json = serde_json::from_str(trimmed)
         .map_err(|e| Error::Db(format!("SurrealDB 响应不是合法 JSON：{e}；响应片段：{}", snippet(trimmed))))?;
+    Ok(parse_statements_value(value))
+}
+
+/// 把已解析的 JSON 当语句结果数组处理（WS `query` 直接返回 `result` 字段的值）。
+fn parse_statements_value(value: Json) -> Vec<StmtResult> {
     let items = match value {
         Json::Array(items) => items,
         other => vec![other],
@@ -152,7 +399,7 @@ pub fn parse_statements(text: &str) -> Result<Vec<StmtResult>> {
         };
         out.push(StmtResult { ok, result, error });
     }
-    Ok(out)
+    out
 }
 
 /// 取一片响应文本用于错误提示（截断，不整段倾倒）。
@@ -219,8 +466,25 @@ fn parse_settings(cs: &ConnectionString) -> Result<SurrealSettings> {
             .unwrap_or(8000);
         format!("http://{server}:{port}")
     };
+    // WebSocket 目标：默认走 WS（性能最优）；`Transport=http` 或 https 地址强制只用 HTTP
+    let transport = cs
+        .get("transport")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "ws".to_string());
+    let ws_target = if transport == "http" {
+        None
+    } else {
+        base_url.strip_prefix("http://").map(|rest| {
+            let (host, port) = match rest.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(80)),
+                None => (rest.to_string(), 80),
+            };
+            (host, port)
+        })
+    };
     Ok(SurrealSettings {
         base_url,
+        ws_target,
         namespace,
         database,
         user,
@@ -334,16 +598,16 @@ impl SqlSession for SurrealSession {
     }
 
     fn begin(&mut self) -> Result<()> {
-        // HTTP `/sql` 每个请求独立；跨请求事务需 WebSocket `/rpc` 会话（见模块注释）
-        Ok(())
+        // WS 路径：真交互事务（`begin` → 后续请求带 `txn`）
+        self.ws_control("begin")
     }
 
     fn commit(&mut self) -> Result<()> {
-        Ok(())
+        self.ws_control("commit")
     }
 
     fn rollback(&mut self) -> Result<()> {
-        Ok(())
+        self.ws_control("rollback")
     }
 
     fn last_identity(&mut self) -> Result<i64> {
@@ -434,6 +698,49 @@ mod tests {
         let s3 = parse_settings(&cs3).unwrap();
         assert_eq!(s3.base_url, "https://surreal.example.com");
         assert_eq!(s3.namespace, "ns");
+    }
+
+    #[test]
+    fn signin_bodies_cover_root_ns_db_scopes() {
+        let cs = ConnectionString::parse(
+            "Server=127.0.0.1;Port=8000;Namespace=app;Database=main;Uid=root;Pwd=root;Provider=SurrealDB",
+        );
+        let settings = parse_settings(&cs).unwrap();
+        let bodies = signin_bodies(&settings);
+        assert_eq!(bodies.len(), 3);
+        // root 级：绝不能带 ns/db（带了服务端会按下一级校验而失败）
+        let root: Json = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(root["user"], Json::String("root".into()));
+        assert!(root.get("ns").is_none() && root.get("db").is_none());
+        let ns: Json = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(ns["ns"], Json::String("app".into()));
+        assert!(ns.get("db").is_none());
+        let db: Json = serde_json::from_str(&bodies[2]).unwrap();
+        assert_eq!(db["ns"], Json::String("app".into()));
+        assert_eq!(db["db"], Json::String("main".into()));
+    }
+
+    #[test]
+    fn parse_signin_token_reads_jwt_and_refresh_pair() {
+        assert_eq!(
+            parse_signin_token("\"eyJhbGciOi.payload.sig\"").as_deref(),
+            Some("eyJhbGciOi.payload.sig")
+        );
+        // 实测（4.1.0-nightly）`POST /signin` 的真实响应形状
+        assert_eq!(
+            parse_signin_token(
+                r#"{"code":200,"details":"Authentication succeeded","token":"e.y.J"}"#
+            )
+            .as_deref(),
+            Some("e.y.J")
+        );
+        assert_eq!(
+            parse_signin_token(r#"{"access":"a.b.c","refresh":"d.e.f"}"#).as_deref(),
+            Some("a.b.c")
+        );
+        assert_eq!(parse_signin_token("\"\""), None);
+        assert_eq!(parse_signin_token("not json"), None);
+        assert_eq!(parse_signin_token(r#"{"refresh":"x"}"#), None);
     }
 
     #[test]
