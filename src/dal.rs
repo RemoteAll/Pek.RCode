@@ -839,6 +839,18 @@ impl Dal {
             .is_some_and(|info| info.is_wodenbase)
     }
 
+    /// 批量写入的默认批大小（按方言 + **运行时服务端探测**）。
+    ///
+    /// - wodenbase（走 MySQL 协议但批大小实测与 MySQL 不同）：[`crate::batch::WODENBASE_INSERT_BATCH_SIZE`] = 2000
+    ///   （本机 release 1.2.1 实测：批 250/500/1000/2000/5000 → 20.0/23.2/24.8/**28.5**/20.7 万行/秒）；
+    /// - 其余走 [`crate::batch::default_insert_batch_size`]（MySQL 500 / SurrealDB 500 / 其它 5000）。
+    pub fn default_insert_batch_size(&self) -> usize {
+        if self.is_wodenbase() {
+            return crate::batch::WODENBASE_INSERT_BATCH_SIZE;
+        }
+        crate::batch::default_insert_batch_size(self.kind)
+    }
+
     /// 服务端版本（未探测返回 `None`）。
     ///
     /// # 返回值
@@ -3428,11 +3440,13 @@ impl<'a> TableRef<'a> {
         batch_size: Option<usize>,
     ) -> Result<u64> {
         self.ensure_writable()?;
+        // 服务端探测（一次 `SELECT VERSION()`，此后读缓存）：批大小（wodenbase 用 2000）与能力位靠它。
+        self.dal.ensure_server(session);
         let Some(first) = rows.first() else {
             return Ok(0);
         };
         let batch = batch_size
-            .unwrap_or_else(|| crate::batch::default_insert_batch_size(self.dal.kind))
+            .unwrap_or_else(|| self.dal.default_insert_batch_size())
             .max(1);
 
         // 列集 = 首行列集；首行自增列为 0/缺失 → 整批排除自增列（对齐 C# `BuildInsertColumns`）
@@ -3644,6 +3658,8 @@ impl<'a> TableRef<'a> {
         batch_size: Option<usize>,
     ) -> Result<u64> {
         self.ensure_writable()?;
+        // 服务端探测（同 `write_batch_rows_core`）：upsert 的默认批大小也按 wodenbase 探测结果。
+        self.dal.ensure_server(session);
         let Some(first) = rows.first() else {
             return Ok(0);
         };
@@ -3654,7 +3670,7 @@ impl<'a> TableRef<'a> {
             )));
         }
         let batch = batch_size
-            .unwrap_or_else(|| crate::batch::default_insert_batch_size(self.dal.kind))
+            .unwrap_or_else(|| self.dal.default_insert_batch_size())
             .max(1);
         // 列集 = 首行列集；首行自增列为 0/缺失 → 整批排除自增列（对齐 C# `BuildInsertColumns`）
         let identity = self.table.identity().map(|c| c.name.clone());
@@ -4320,7 +4336,7 @@ impl<'a> TableRef<'a> {
         if conflict_columns.is_empty() {
             return Err(Error::Argument("批量 Upsert 必须指定冲突列".into()));
         }
-        let default_batch = crate::batch::default_insert_batch_size(self.dal.kind);
+        let default_batch = self.dal.default_insert_batch_size();
         // 与 `write_batch` 同口径：先取方言默认批大小，再按单语句参数上限收紧
         // （列多时 500 行也可能超 SQLite 的 32766 参数上限）
         let max_params = self.dal.kind.max_statement_params();

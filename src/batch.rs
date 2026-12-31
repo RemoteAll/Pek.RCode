@@ -68,6 +68,9 @@ pub const DEFAULT_BATCH_INTERVAL_MS: u64 = 100;
 /// - MySQL/MariaDB：`500`（实测最优，见 [`MYSQL_INSERT_BATCH_SIZE`]）；
 /// - SurrealDB：`500`（`/sql` 请求体上限 1 MiB，见 [`SURREAL_INSERT_BATCH_SIZE`]）；
 /// - 其余方言：`5000`（对齐 C# `DAL.GetBatchSize()`）。
+///
+/// 注：**wodenbase 走 MySQL 族**，但批大小有实测不同（2000 最优）→ 见
+/// [`crate::dal::Dal::default_insert_batch_size`]（带运行时 `is_wodenbase()` 探测）。
 pub fn default_insert_batch_size(kind: crate::dialect::DatabaseKind) -> usize {
     match kind {
         crate::dialect::DatabaseKind::MySql => MYSQL_INSERT_BATCH_SIZE,
@@ -75,6 +78,21 @@ pub fn default_insert_batch_size(kind: crate::dialect::DatabaseKind) -> usize {
         _ => DEFAULT_INSERT_BATCH_SIZE,
     }
 }
+
+/// wodenbase 批量写入批大小（**实测最优**：本机 release 1.2.1，4 列 × 2 万行，显式事务，单连接）。
+///
+/// | 批 | 行/秒 |
+/// |---:|---:|
+/// | 250 | 200,346 |
+/// | 500 | 231,906 |
+/// | 1000 | 247,708 |
+/// | **2000** | **285,215** |
+/// | 5000 | 206,760 |
+///
+/// 与 MySQL/MariaDB 的「500 最优」不同（见 [`MYSQL_INSERT_BATCH_SIZE`]）；
+/// wodenbase 走 MySQL 协议但批 2000 比 500 快 ~23%。选择在 [`crate::dal::Dal::default_insert_batch_size`]
+/// 里按 `is_wodenbase()` 运行时探测决定。
+pub const WODENBASE_INSERT_BATCH_SIZE: usize = 2_000;
 
 /// 批量写入模式（对应 C# `IDbSession.Insert / InsertIgnore / Replace / Upsert` 的多行实现；
 /// 定义在 [`crate::sqlbuild`]，由本模块再导出）。
