@@ -661,6 +661,20 @@ fn open_odbc(_kind: DatabaseKind, _conn_str: &ConnectionString) -> Result<Box<dy
     ))
 }
 
+/// 服务端版本探测语句（按方言；没有版本接口的方言返回 `None`）。
+fn version_probe_sql(kind: DatabaseKind) -> Option<&'static str> {
+    match kind {
+        DatabaseKind::MySql => Some("SELECT VERSION()"),
+        DatabaseKind::PostgreSql
+        | DatabaseKind::KingBase
+        | DatabaseKind::HighGo
+        | DatabaseKind::VastBase => Some("SELECT version()"),
+        DatabaseKind::Sqlite | DatabaseKind::DuckDb => Some("SELECT sqlite_version()"),
+        DatabaseKind::SqlServer => Some("SELECT @@VERSION"),
+        _ => None,
+    }
+}
+
 impl Dal {
     /// 仅按连接串创建（不加载模型，不做任何连接）。
     pub fn open(conn_str: &str) -> Result<Self> {
@@ -754,15 +768,8 @@ impl Dal {
             return Ok(());
         }
 
-        let sql = match self.kind {
-            DatabaseKind::MySql => "SELECT VERSION()",
-            DatabaseKind::PostgreSql
-            | DatabaseKind::KingBase
-            | DatabaseKind::HighGo
-            | DatabaseKind::VastBase => "SELECT version()",
-            DatabaseKind::Sqlite | DatabaseKind::DuckDb => "SELECT sqlite_version()",
-            DatabaseKind::SqlServer => "SELECT @@VERSION",
-            _ => return Ok(()),
+        let Some(sql) = version_probe_sql(self.kind) else {
+            return Ok(());
         };
 
         let mut session = self.open_session()?;
@@ -778,6 +785,38 @@ impl Dal {
 
         let _ = self.server.set(ServerInfo::parse(&raw));
         Ok(())
+    }
+
+    /// 在**已有会话**上探测一次服务端版本并缓存（幂等；与 [`Dal::detect_server`] 共用同一份缓存）。
+    ///
+    /// 面向「先拿到会话、再按能力选 SQL」的路径：`Dal::open` 不做任何连接，也就不会探测版本；
+    /// 调用方拿到会话后调本方法补一次，`sql_features()` 才能反映真实服务端（如 wodenbase 的
+    /// `RETURNING`）。探测失败不报错——保持保守档（`sql_features()` 全关）。
+    pub fn ensure_server(&self, session: &mut dyn SqlSession) {
+        if self.server.get().is_some() {
+            return;
+        }
+        let Some(sql) = version_probe_sql(self.kind) else {
+            return;
+        };
+        if let Ok(rows) = session.query(sql, &[])
+            && let Some(raw) = rows
+                .first()
+                .and_then(|row| row.get(0))
+                .map(|value| value.to_text())
+            && !raw.trim().is_empty()
+        {
+            let _ = self.server.set(ServerInfo::parse(&raw));
+        }
+    }
+
+    /// 连接的服务端是否 wodenbase（未探测 = `false`）。
+    ///
+    /// 需先 [`Dal::detect_server`] 或 [`Dal::ensure_server`]；未探测时返回 `false`（走 MySQL 保守写法）。
+    pub fn is_wodenbase(&self) -> bool {
+        self.server
+            .get()
+            .is_some_and(|info| info.is_wodenbase)
     }
 
     /// 服务端版本（未探测返回 `None`）。
@@ -1514,21 +1553,54 @@ impl Dal {
             if idx.columns.is_empty() {
                 continue;
             }
-            let unique_exists = existing
-                .iter()
-                .any(|e| e.unique && same_index(&e.columns, &idx.columns));
+            let want_name = self.kind.index_name(table, idx);
+            // wodenbase 扩展索引（全文 / 向量 / 部分索引）：语义不止「同列」，按**名字 + 方法**判存在；
+            // 同名但方法（或是否有部分谓词）不同 → 先删再建。
+            if idx.method != crate::model::IndexMethod::BTree || idx.where_clause.is_some() {
+                let same_name = existing
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(&want_name));
+                if let Some(e) = same_name
+                    && e.method == idx.method
+                    && e.where_clause.is_some() == idx.where_clause.is_some()
+                {
+                    continue;
+                }
+                if let Some(e) = same_name
+                    && let Some(drop_sql) = self.kind.drop_index_sql(&e.name, Some(table_name))
+                {
+                    self.exec_ddl(session, mode, report, &drop_sql)?;
+                    report
+                        .dropped_indexes
+                        .push((table_name.to_string(), e.name.clone()));
+                }
+                if let Some(sql) = self.kind.create_index_sql(table, idx) {
+                    self.exec_ddl(session, mode, report, &sql)?;
+                    report.added_indexes.push((table_name.to_string(), want_name));
+                }
+                continue;
+            }
+            let unique_exists = existing.iter().any(|e| {
+                e.method == crate::model::IndexMethod::BTree
+                    && e.unique
+                    && same_index(&e.columns, &idx.columns)
+            });
             if unique_exists
-                || (!idx.unique && existing.iter().any(|e| same_index(&e.columns, &idx.columns)))
+                || (!idx.unique
+                    && existing.iter().any(|e| {
+                        e.method == crate::model::IndexMethod::BTree
+                            && same_index(&e.columns, &idx.columns)
+                    }))
             {
                 // 已有同列唯一索引；或模型不要求唯一而库里已有同列索引（不降级）
                 continue;
             }
-            let want_name = self.kind.index_name(table, idx);
             // 模型要求唯一但库里只有同列普通索引 → 同名时先删再建
             let mut dropped_plain: Option<String> = None;
             if idx.unique
                 && let Some(plain) = existing.iter().find(|e| {
-                    !e.unique
+                    e.method == crate::model::IndexMethod::BTree
+                        && !e.unique
                         && same_index(&e.columns, &idx.columns)
                         && e.name.eq_ignore_ascii_case(&want_name)
                 })
@@ -1603,11 +1675,14 @@ impl Dal {
             let in_model = table
                 .indexes
                 .iter()
-                .any(|idx| same_index(&idx.columns, &e.columns));
-            let redundant = !e.unique
-                && existing
-                    .iter()
-                    .any(|o| o.unique && same_index(&o.columns, &e.columns));
+                .any(|idx| idx.method == e.method && same_index(&idx.columns, &e.columns));
+            let redundant = e.method == crate::model::IndexMethod::BTree
+                && !e.unique
+                && existing.iter().any(|o| {
+                    o.method == crate::model::IndexMethod::BTree
+                        && o.unique
+                        && same_index(&o.columns, &e.columns)
+                });
             if in_model && !redundant {
                 continue;
             }
@@ -2382,16 +2457,17 @@ impl Dal {
                                     if idx.columns.is_empty() {
                                         continue;
                                     }
-                                    let unique_exists = db
-                                        .indexes
-                                        .iter()
-                                        .any(|e| e.unique && same_index(&e.columns, &idx.columns));
+                                    let unique_exists = db.indexes.iter().any(|e| {
+                                        e.method == crate::model::IndexMethod::BTree
+                                            && e.unique
+                                            && same_index(&e.columns, &idx.columns)
+                                    });
                                     if unique_exists
                                         || (!idx.unique
-                                            && db
-                                                .indexes
-                                                .iter()
-                                                .any(|e| same_index(&e.columns, &idx.columns)))
+                                            && db.indexes.iter().any(|e| {
+                                                e.method == crate::model::IndexMethod::BTree
+                                                    && same_index(&e.columns, &idx.columns)
+                                            }))
                                     {
                                         continue;
                                     }
@@ -2399,7 +2475,8 @@ impl Dal {
                                     let want_name = self.kind.index_name(table, idx);
                                     if idx.unique
                                         && let Some(existing) = db.indexes.iter().find(|e| {
-                                            !e.unique
+                                            e.method == crate::model::IndexMethod::BTree
+                                                && !e.unique
                                                 && same_index(&e.columns, &idx.columns)
                                                 && e.name.eq_ignore_ascii_case(&want_name)
                                         })
@@ -2421,7 +2498,7 @@ impl Dal {
                                     let in_model = table
                                         .indexes
                                         .iter()
-                                        .any(|idx| same_index(&idx.columns, &e.columns));
+                                        .any(|idx| idx.method == e.method && same_index(&idx.columns, &e.columns));
                                     if !in_model {
                                         // `Full` 档专用：删除类预检脚本（主键/自动索引不可删）
                                         if !is_primary_index_name(&e.name)
@@ -4450,6 +4527,117 @@ impl<'a> TableRef<'a> {
         Ok(affected)
     }
 
+    // ── wodenbase 扩展：`INSERT / UPDATE / DELETE ... RETURNING` ─────────────────────
+    //
+    // wodenbase 走 MySQL 协议族，但带 PostgreSQL 18 风格的 DML `RETURNING`：写语句在同一次往返里
+    // 返回写后 / 写前（`OLD.列` / `NEW.列`）的行。普通 MySQL / MariaDB 没有该语法，
+    // 调用会明确报 `Error::Unsupported`（不静默退化）。
+
+    /// 拼 ` RETURNING <列…>` 子句（`returning` 为空 = `RETURNING *`；列名按方言引用）。
+    fn returning_clause(&self, returning: &[&str]) -> String {
+        if returning.is_empty() {
+            return " RETURNING *".to_string();
+        }
+        let mut out = String::from(" RETURNING ");
+        for (i, col) in returning.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&self.dal.kind.quote(col));
+        }
+        out
+    }
+
+    /// 校验服务端支持 DML `RETURNING`（wodenbase 扩展），不支持立刻报错。
+    fn ensure_returning(&self, session: &mut dyn SqlSession) -> Result<()> {
+        self.dal.ensure_server(session);
+        if self.dal.sql_features().dml_returning {
+            return Ok(());
+        }
+        let server = self
+            .dal
+            .server_info()
+            .map(|info| info.label())
+            .unwrap_or_else(|| "未探测".to_string());
+        Err(Error::Unsupported(format!(
+            "RETURNING 需要 wodenbase 服务端（当前：{server}）；普通 MySQL / MariaDB 不支持该语法"
+        )))
+    }
+
+    /// 仅 wodenbase：`INSERT ... RETURNING` —— 一次往返拿回写入后的行（自增列、默认值、生成列等）。
+    ///
+    /// - `returning` 为空 = `RETURNING *`；
+    /// - 审计列拦截器与 [`TableRef::insert`] 一致；写入后同样失效实体缓存；
+    /// - 非 wodenbase 服务端返回 `Error::Unsupported`。
+    pub fn insert_returning(
+        &self,
+        session: &mut dyn SqlSession,
+        fields: &[(&str, DbValue)],
+        returning: &[&str],
+    ) -> Result<RowSet> {
+        self.ensure_writable()?;
+        self.ensure_returning(session)?;
+        let values =
+            crate::interceptor::prepare(self.table, crate::interceptor::DataMethod::Insert, fields);
+        let (mut sql, params) =
+            sqlbuild::insert_sql_owned_named(self.dal.kind, self.table, self.physical_name(), values)?;
+        sql.push_str(&self.returning_clause(returning));
+        self.dal.log_sql(&sql);
+        let set = session.query_owned(&sql, params)?;
+        self.dal.invalidate_cache(self.physical_name());
+        Ok(set)
+    }
+
+    /// 仅 wodenbase：`UPDATE ... WHERE ... RETURNING` —— 一次往返拿回被改后的行。
+    ///
+    /// `returning` 为空 = `RETURNING *`；审计列拦截器与 [`TableRef::update_where`] 一致。
+    pub fn update_where_returning(
+        &self,
+        session: &mut dyn SqlSession,
+        sets: &[(&str, DbValue)],
+        filter: &Where,
+        returning: &[&str],
+    ) -> Result<RowSet> {
+        self.ensure_writable()?;
+        if sets.is_empty() {
+            return Err(Error::Argument("按条件更新至少需要一个待更新字段".into()));
+        }
+        self.ensure_returning(session)?;
+        let values =
+            crate::interceptor::prepare(self.table, crate::interceptor::DataMethod::Update, sets);
+        let (mut sql, params) = sqlbuild::update_sql_owned_named(
+            self.dal.kind,
+            self.table,
+            self.physical_name(),
+            values,
+            filter,
+        )?;
+        sql.push_str(&self.returning_clause(returning));
+        self.dal.log_sql(&sql);
+        let set = session.query_owned(&sql, params)?;
+        self.dal.invalidate_cache(self.physical_name());
+        Ok(set)
+    }
+
+    /// 仅 wodenbase：`DELETE ... WHERE ... RETURNING` —— 一次往返拿回被删掉的行（`OLD` 镜像）。
+    ///
+    /// `returning` 为空 = `RETURNING *`。
+    pub fn delete_where_returning(
+        &self,
+        session: &mut dyn SqlSession,
+        filter: &Where,
+        returning: &[&str],
+    ) -> Result<RowSet> {
+        self.ensure_writable()?;
+        self.ensure_returning(session)?;
+        let (mut sql, params) = sqlbuild::delete_sql_named(self.dal.kind, self.physical_name(), filter);
+        sql.push_str(&self.returning_clause(returning));
+        self.dal.log_sql(&sql);
+        let set = session.query_owned(&sql, params)?;
+        self.dal.invalidate_cache(self.physical_name());
+        Ok(set)
+    }
+
     /// 主键是否存在。
     pub fn exists_by_pk(&self, session: &mut dyn SqlSession, pk: &[DbValue]) -> Result<bool> {
         Ok(self.find_by_pk(session, pk)?.is_some())
@@ -4878,6 +5066,7 @@ mod tests {
             column_name: None,
             data_type: crate::types::DataType::String,
             raw_type: None,
+            vector_type: None,
             length: 100,
             precision: 0,
             scale: 0,
@@ -5294,6 +5483,7 @@ mod tests {
             column_name: None,
             data_type,
             raw_type: None,
+            vector_type: None,
             length,
             precision: 0,
             scale: 0,

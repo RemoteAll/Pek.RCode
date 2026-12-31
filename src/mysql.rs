@@ -152,6 +152,7 @@ impl MysqlSession {
                             is_bit: false,
                             is_binary: false,
                             is_json: false,
+                            is_vector: false,
                         },
                     ),
                 });
@@ -608,19 +609,41 @@ struct ValueMeta {
     is_binary: bool,
     /// 是否 JSON 列（字符集是 binary，会带 `BINARY_FLAG`，但内容应还原为文本）
     is_json: bool,
+    /// 是否向量列（wodenbase `VECTOR(n)`，MySQL 线类型 242）
+    is_vector: bool,
 }
 
 impl ValueMeta {
     /// 从驱动列描述构造。
     fn of(column: &Column) -> Self {
         let is_json = column.column_type() == ColumnType::MYSQL_TYPE_JSON;
+        let is_vector = column.column_type() == ColumnType::MYSQL_TYPE_VECTOR;
         Self {
             is_bit: column.column_type() == ColumnType::MYSQL_TYPE_BIT,
-            // JSON 列字符集为 binary，带有 BINARY_FLAG；优先级低于 is_json
-            is_binary: !is_json && column.flags().contains(ColumnFlags::BINARY_FLAG),
+            // JSON/向量列字符集为 binary，带有 BINARY_FLAG；优先级低于 is_json / is_vector
+            is_binary: !is_json && !is_vector && column.flags().contains(ColumnFlags::BINARY_FLAG),
             is_json,
+            is_vector,
         }
     }
+}
+
+/// wodenbase 原生 `VECTOR` 线格式（小端 FLOAT32 坐标串）→ 文本 `[x,y,z]`。
+///
+/// 与 `vector_result_format=TEXT` 的文本形态一致（`1` 而不是 `1.0`，Rust Display 的 f32 即是如此）。
+fn vector_bytes_to_text(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2 + 2);
+    out.push('[');
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+    out
 }
 
 /// MySQL 值 → `DbValue`。
@@ -632,7 +655,20 @@ fn mysql_to_dbvalue(value: Value, meta: &ValueMeta) -> DbValue {
         Value::Float(v) => DbValue::Float(f64::from(v)),
         Value::Double(v) => DbValue::Float(v),
         Value::Bytes(bytes) => {
-            if meta.is_bit {
+            if meta.is_vector {
+                // wodenbase 向量列：原生线格式是小端 FLOAT32 坐标串；
+                // 若服务端按 `vector_result_format=TEXT` 返回文本（以 `[` 开头）则原样保留。
+                if bytes.first() == Some(&b'[') {
+                    match String::from_utf8(bytes) {
+                        Ok(text) => DbValue::Text(text),
+                        Err(e) => DbValue::Blob(e.into_bytes()),
+                    }
+                } else if !bytes.is_empty() && bytes.len() % 4 == 0 {
+                    DbValue::Text(vector_bytes_to_text(&bytes))
+                } else {
+                    DbValue::Blob(bytes)
+                }
+            } else if meta.is_bit {
                 // BIT(n) 按大端字节序列返回
                 let mut acc: u64 = 0;
                 for b in &bytes {
@@ -1070,23 +1106,46 @@ mod tests {
             is_bit: false,
             is_binary: false,
             is_json: false,
+            is_vector: false,
         };
         let blob_meta = ValueMeta {
             is_bit: false,
             is_binary: true,
             is_json: false,
+            is_vector: false,
         };
         let bit_meta = ValueMeta {
             is_bit: true,
             is_binary: true,
             is_json: false,
+            is_vector: false,
         };
         // JSON 列的字符集是 binary（带 BINARY_FLAG），但仍应还原为文本而非 Blob
         let json_meta = ValueMeta {
             is_bit: false,
             is_binary: true,
             is_json: true,
+            is_vector: false,
         };
+        // 向量列：原生线格式（小端 FLOAT32）读成文本 `[x,y,z]`；已是文本的形态原样保留
+        let vector_meta = ValueMeta {
+            is_bit: false,
+            is_binary: true,
+            is_json: false,
+            is_vector: true,
+        };
+        let mut raw = Vec::new();
+        for v in [1.0f32, -2.5, 3.25] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            mysql_to_dbvalue(Value::Bytes(raw), &vector_meta).as_str(),
+            Some("[1,-2.5,3.25]")
+        );
+        assert_eq!(
+            mysql_to_dbvalue(Value::Bytes(b"[1,2,3]".to_vec()), &vector_meta).as_str(),
+            Some("[1,2,3]")
+        );
 
         assert!(mysql_to_dbvalue(Value::NULL, &text_meta).is_null());
         assert_eq!(

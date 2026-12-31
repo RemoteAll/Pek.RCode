@@ -11,7 +11,7 @@
 //! 生成脚本与后续驱动接入（MySQL 优先）。
 
 use crate::error::{Error, Result};
-use crate::model::{ColumnMeta, IndexMeta, TableMeta};
+use crate::model::{ColumnMeta, IndexMeta, IndexMethod, TableMeta};
 use crate::types::DataType;
 
 /// 数据库类型（对应 C# 的 `DatabaseType`，覆盖 DH.NCode 全部主要数据库）。
@@ -241,6 +241,10 @@ impl DatabaseKind {
             "mysql" | "mariadb" | "system.data.mysql" => Ok(DatabaseKind::MySql),
             // NovaDb：NewLife 自研库，连接串/语法/自增均与 MySQL 一致
             "novadb" | "nova" => Ok(DatabaseKind::MySql),
+            // WodenBase：MySQL 协议族（反引号 / `?` / `AUTO_INCREMENT` / `LAST_INSERT_ID()` 全同 MySQL），
+            // 方言复用 MySQL；连上后按版本串（`8.0.46-wodenbase-…`）识别为 wodenbase，
+            // 自动打开 `INSERT/UPDATE/DELETE ... RETURNING` 等扩展特性（见 [`SqlFeatures`]）
+            "wodenbase" | "woden" | "wb" => Ok(DatabaseKind::MySql),
             "sqlserver" | "mssql" | "system.data.sqlclient" | "microsoft.data.sqlclient" => {
                 Ok(DatabaseKind::SqlServer)
             }
@@ -275,7 +279,7 @@ impl DatabaseKind {
                     .into(),
             )),
             other => Err(Error::Unsupported(format!(
-                "未知的数据库类型 provider={other}\n支持：sqlite/mysql(nova)/sqlserver/postgresql(highgo/kingbase/vastbase)/oracle/\
+                "未知的数据库类型 provider={other}\n支持：sqlite/mysql(nova/wodenbase)/sqlserver/postgresql(highgo/kingbase/vastbase)/oracle/\
                  duckdb/firebird/clickhouse/tdengine/influxdb/hana/mongodb/db2/dameng/iris/access"
             ))),
         }
@@ -303,7 +307,9 @@ impl DatabaseKind {
 
         match lower.as_str() {
             "sqlite" => Ok(DatabaseKind::Sqlite),
-            "mysql" | "mariadb" | "novadb" | "nova" => Ok(DatabaseKind::MySql),
+            "mysql" | "mariadb" | "novadb" | "nova" | "wodenbase" | "woden" => {
+                Ok(DatabaseKind::MySql)
+            }
             "sqlserver" | "mssql" => Ok(DatabaseKind::SqlServer),
             "oracle" => Ok(DatabaseKind::Oracle),
             "postgresql" | "postgres" => Ok(DatabaseKind::PostgreSql),
@@ -522,6 +528,8 @@ impl DatabaseKind {
                 // SQLite 无 JSON 类型；声明成 `json` 会得到 NUMERIC 亲和度而把 JSON 数字文字转成数字，
                 // 故一律存 TEXT（JSON1/JSONB 函数对 TEXT 同样生效）
                 DataType::Json => "text".into(),
+                // 无原生向量类型：以文本 `[x,y,z]` 退化承载
+                DataType::Vector => "text".into(),
             },
             DatabaseKind::MySql => match t {
                 // 与 DH.NCode 对齐：MySQL 布尔用 TINYINT（读取时 0/1 → bool）
@@ -547,6 +555,8 @@ impl DatabaseKind {
                 DataType::Binary => "longblob".into(),
                 // 5.7.8+ 原生 JSON：紧凑二进制存储 + 服务端合法性校验
                 DataType::Json => "JSON".into(),
+                // wodenbase 扩展：`VECTOR(n, datatype)`（维度取 `Length`；元素类型取 `VectorType`）
+                DataType::Vector => vector_type_sql(col),
             },
             DatabaseKind::SqlServer => match t {
                 DataType::Boolean => "bit".into(),
@@ -568,6 +578,7 @@ impl DatabaseKind {
                 DataType::Binary => "varbinary(max)".into(),
                 // SQL Server 2016+ 以 nvarchar(max) + ISJSON 承载 JSON（2025 才有原生 json 类型）
                 DataType::Json => "nvarchar(max)".into(),
+                DataType::Vector => "nvarchar(max)".into(),
             },
             // PostgreSQL 与国产 PG 系（金仓/瀚高/海量）类型映射一致
             DatabaseKind::PostgreSql
@@ -592,6 +603,7 @@ impl DatabaseKind {
                 DataType::Binary => "bytea".into(),
                 // jsonb：二进制存储 + 去重键 + 可索引 / 可用操作符查询
                 DataType::Json => "jsonb".into(),
+                DataType::Vector => "text".into(),
             },
             DatabaseKind::Oracle => match t {
                 DataType::Boolean => "number(1)".into(),
@@ -613,6 +625,7 @@ impl DatabaseKind {
                 DataType::Binary => "blob".into(),
                 // 在 Oracle 21c 之前无原生 JSON 类型；CLOB 兼容面最广
                 DataType::Json => "clob".into(),
+                DataType::Vector => "clob".into(),
             },
             DatabaseKind::DuckDb => match t {
                 DataType::Boolean => "BOOLEAN".into(),
@@ -632,6 +645,7 @@ impl DatabaseKind {
                 DataType::DateTime => "TIMESTAMP".into(),
                 DataType::Binary => "BLOB".into(),
                 DataType::Json => "JSON".into(),
+                DataType::Vector => "TEXT".into(),
             },
             DatabaseKind::Firebird => match t {
                 // 与 DH.NCode 对齐：Firebird 无布尔类型，用 SMALLINT 承载
@@ -652,6 +666,7 @@ impl DatabaseKind {
                 DataType::DateTime => "TIMESTAMP".into(),
                 DataType::Binary => "BLOB".into(),
                 DataType::Json => "BLOB SUB_TYPE TEXT".into(),
+                DataType::Vector => "BLOB SUB_TYPE TEXT".into(),
             },
             DatabaseKind::ClickHouse => match t {
                 DataType::Boolean | DataType::Byte => "UInt8".into(),
@@ -663,6 +678,7 @@ impl DatabaseKind {
                 DataType::Decimal => format!("Decimal({},{})", col.precision, col.scale),
                 // ClickHouse 字符串无长度参数
                 DataType::String | DataType::Binary | DataType::Json => "String".into(),
+                DataType::Vector => "String".into(),
                 DataType::DateTime => "DateTime64(6)".into(),
             },
             DatabaseKind::TDengine => match t {
@@ -686,6 +702,7 @@ impl DatabaseKind {
                 DataType::DateTime => "TIMESTAMP".into(),
                 DataType::Binary => "BLOB".into(),
                 DataType::Json => "TEXT".into(),
+                DataType::Vector => "TEXT".into(),
             },
             DatabaseKind::InfluxDb => match t {
                 DataType::Boolean => "BOOLEAN".into(),
@@ -697,6 +714,7 @@ impl DatabaseKind {
                 DataType::DateTime => "TIMESTAMP".into(),
                 DataType::Binary => "BINARY".into(),
                 DataType::Json => "STRING".into(),
+                DataType::Vector => "STRING".into(),
             },
             DatabaseKind::Hana => match t {
                 DataType::Boolean => "BOOLEAN".into(),
@@ -723,6 +741,7 @@ impl DatabaseKind {
                     }
                 }
                 DataType::Json => "NCLOB".into(),
+                DataType::Vector => "NCLOB".into(),
             },
             // 文档型：返回 BSON 类型名（供模型导出/诊断参考）
             DatabaseKind::MongoDb => match t {
@@ -735,6 +754,7 @@ impl DatabaseKind {
                 DataType::DateTime => "date".into(),
                 DataType::Binary => "binData".into(),
                 DataType::Json => "object".into(),
+                DataType::Vector => "array".into(),
             },
             // 与 DH.NCode 对齐：DB2 采用 Oracle 兼容模式（NUMBER/BINARY_FLOAT/To_Date）
             DatabaseKind::Db2 => match t {
@@ -756,6 +776,7 @@ impl DatabaseKind {
                 DataType::DateTime => "TIMESTAMP".into(),
                 DataType::Binary => "BLOB".into(),
                 DataType::Json => "CLOB".into(),
+                DataType::Vector => "CLOB".into(),
             },
             // 与 DH.NCode 对齐：达梦类型（BIT/TINYINT/DEC/DATETIME/BLOB）
             DatabaseKind::DaMeng => match t {
@@ -777,6 +798,7 @@ impl DatabaseKind {
                 DataType::DateTime => "DATETIME".into(),
                 DataType::Binary => "BLOB".into(),
                 DataType::Json => "CLOB".into(),
+                DataType::Vector => "CLOB".into(),
             },
             // 与 DH.NCode 对齐：IRIS 类型表（布尔用 TINYINT 承载）
             DatabaseKind::Iris => match t {
@@ -798,6 +820,7 @@ impl DatabaseKind {
                 DataType::DateTime => "DATETIME".into(),
                 DataType::Binary => "BLOB".into(),
                 DataType::Json => "LONGVARCHAR".into(),
+                DataType::Vector => "LONGVARCHAR".into(),
             },
             DatabaseKind::Access => match t {
                 DataType::Boolean => "BIT".into(),
@@ -818,6 +841,7 @@ impl DatabaseKind {
                 DataType::DateTime => "DATETIME".into(),
                 DataType::Binary => "BINARY".into(),
                 DataType::Json => "MEMO".into(),
+                DataType::Vector => "MEMO".into(),
             },
         }
     }
@@ -884,6 +908,14 @@ impl DatabaseKind {
         if idx.columns.is_empty() {
             return None;
         }
+        // wodenbase 扩展索引：全文（`CREATE FULLTEXT INDEX`）、向量（`USING HNSW|IVF WITH (…)`）
+        // 与部分索引（`… WHERE 谓词`）——仅 MySQL 协议族生成；其它方言无此语法 → 不生成。
+        if idx.method != IndexMethod::BTree || idx.where_clause.is_some() {
+            if *self != DatabaseKind::MySql {
+                return None;
+            }
+            return Some(self.create_extension_index_sql(table, idx));
+        }
         let cols: Vec<String> = idx
             .columns
             .iter()
@@ -906,6 +938,106 @@ impl DatabaseKind {
             self.quote(table.effective_table_name()),
             cols.join(", ")
         ))
+    }
+
+    /// wodenbase 扩展索引 DDL：`FULLTEXT` 全文 / `USING HNSW|IVF WITH (…)` 向量 / `WHERE` 部分索引。
+    ///
+    /// 选项顺序固定（metric → m → ef_construction / nlist → quantization），便于黄金断言与幂等比对。
+    fn create_extension_index_sql(&self, table: &TableMeta, idx: &IndexMeta) -> String {
+        let name = self.quote(&self.index_name(table, idx));
+        let table_name = self.quote(table.effective_table_name());
+        let cols: Vec<String> = idx
+            .columns
+            .iter()
+            .map(|c| match table.column(c) {
+                Some(col) => self.quote(table.effective_column_name(col)),
+                None => self.quote(c),
+            })
+            .collect();
+        let mut sql = String::new();
+        match idx.method {
+            IndexMethod::FullText => {
+                sql.push_str("CREATE FULLTEXT INDEX ");
+                sql.push_str(&name);
+                sql.push_str(" ON ");
+                sql.push_str(&table_name);
+                sql.push('(');
+                sql.push_str(&cols.join(", "));
+                sql.push(')');
+            }
+            IndexMethod::Hnsw | IndexMethod::Ivf => {
+                sql.push_str(if idx.unique {
+                    "CREATE UNIQUE INDEX "
+                } else {
+                    "CREATE INDEX "
+                });
+                sql.push_str(&name);
+                sql.push_str(" ON ");
+                sql.push_str(&table_name);
+                sql.push('(');
+                sql.push_str(&cols.join(", "));
+                sql.push_str(") USING ");
+                sql.push_str(if idx.method == IndexMethod::Hnsw {
+                    "HNSW"
+                } else {
+                    "IVF"
+                });
+                let mut opts: Vec<String> = Vec::new();
+                if let Some(metric) = idx.metric.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    opts.push(format!("metric={}", metric.to_ascii_lowercase()));
+                }
+                if idx.method == IndexMethod::Hnsw {
+                    if let Some(m) = idx.m {
+                        opts.push(format!("m={m}"));
+                    }
+                    if let Some(ef) = idx.ef_construction {
+                        opts.push(format!("ef_construction={ef}"));
+                    }
+                }
+                if idx.method == IndexMethod::Ivf
+                    && let Some(n) = idx.nlist
+                {
+                    opts.push(format!("nlist={n}"));
+                }
+                if let Some(q) = idx
+                    .quantization
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    opts.push(format!("quantization={}", q.to_ascii_lowercase()));
+                }
+                if !opts.is_empty() {
+                    sql.push_str(" WITH (");
+                    sql.push_str(&opts.join(", "));
+                    sql.push(')');
+                }
+            }
+            IndexMethod::BTree => {
+                // 只有部分谓词（`WHERE`）的普通 / 唯一索引
+                sql.push_str(if idx.unique {
+                    "CREATE UNIQUE INDEX "
+                } else {
+                    "CREATE INDEX "
+                });
+                sql.push_str(&name);
+                sql.push_str(" ON ");
+                sql.push_str(&table_name);
+                sql.push('(');
+                sql.push_str(&cols.join(", "));
+                sql.push(')');
+            }
+        }
+        if let Some(pred) = idx
+            .where_clause
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sql.push_str(" WHERE ");
+            sql.push_str(pred);
+        }
+        sql
     }
 
     /// 生成删除索引的语句（`Full` 档专用；`None` 表示该数据库不支持独立删索引）。
@@ -1608,6 +1740,26 @@ fn escape_mysql_text(v: &str) -> String {
     v.replace('\\', "\\\\").replace('\'', "''")
 }
 
+/// wodenbase 向量列类型：`VECTOR(n[, ELEM])`。
+///
+/// - 维度取 `ColumnMeta::length`（**不是** `effective_length()`：未写 Length 时它会被补成 50）；
+/// - 元素类型取 `VectorType`（缺省 FLOAT32 时不写，保持与 wodenbase 文档示例一致）；
+/// - 未写 Length → 裸 `VECTOR`（wodenbase 的可变维度 FLOAT32 形态）。
+fn vector_type_sql(col: &ColumnMeta) -> String {
+    let elem = col
+        .vector_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+    let dim = col.length;
+    match (dim > 0, elem.as_deref()) {
+        (true, Some(e)) if e != "FLOAT32" => format!("VECTOR({dim}, {e})"),
+        (true, _) => format!("VECTOR({dim})"),
+        (false, _) => "VECTOR".to_string(),
+    }
+}
+
 /// 渲染默认值：数字/布尔直接内联；其余作为字符串字面量（已含引号的按原样处理）。
 fn render_default(kind: &DatabaseKind, default: &str, col: &ColumnMeta) -> String {
     let trimmed = default.trim();
@@ -1660,6 +1812,12 @@ pub struct ServerInfo {
     pub raw: String,
     /// 是否 MariaDB（版本串含 `MariaDB`）
     pub is_mariadb: bool,
+    /// 是否 wodenbase（版本串形如 `8.0.46-wodenbase-1.2.1-20261230`）
+    ///
+    /// wodenbase 走 MySQL 协议族（[`DatabaseKind::MySql`]），但带扩展语法（`RETURNING`、
+    /// `VECTOR(n)`、部分索引、`FOR SYSTEM_TIME AS OF` 等）。**按版本串识别而不是按 provider 名**：
+    /// 老连接串继续写 `Provider=MySQL` 也能自动用上扩展能力。
+    pub is_wodenbase: bool,
     /// 主版本
     pub major: u32,
     /// 次版本
@@ -1681,7 +1839,9 @@ impl ServerInfo {
     /// 版本信息（解析不出的段补 0）。
     pub fn parse(raw: &str) -> Self {
         let text = raw.trim();
-        let is_mariadb = text.to_ascii_lowercase().contains("mariadb");
+        let lower = text.to_ascii_lowercase();
+        let is_mariadb = lower.contains("mariadb");
+        let is_wodenbase = lower.contains("wodenbase");
 
         // 取第一个「数字与点」组成的片段（跳过库名前缀，如 `MariaDB-10.11.6`）
         let first = text
@@ -1696,6 +1856,7 @@ impl ServerInfo {
         Self {
             raw: text.to_string(),
             is_mariadb,
+            is_wodenbase,
             major,
             minor,
             patch,
@@ -1720,8 +1881,25 @@ impl ServerInfo {
     /// # 返回值
     /// 一行摘要。
     pub fn label(&self) -> String {
-        let brand = if self.is_mariadb { "MariaDB" } else { "Server" };
+        let brand = if self.is_wodenbase {
+            "WodenBase"
+        } else if self.is_mariadb {
+            "MariaDB"
+        } else {
+            "Server"
+        };
         format!("{brand} {}.{}.{}", self.major, self.minor, self.patch)
+    }
+
+    /// 服务端产品名（日志/诊断用）：`WodenBase` / `MariaDB` / `MySQL`。
+    pub fn brand(&self) -> &'static str {
+        if self.is_wodenbase {
+            "WodenBase"
+        } else if self.is_mariadb {
+            "MariaDB"
+        } else {
+            "MySQL"
+        }
     }
 }
 
@@ -1734,6 +1912,10 @@ pub struct SqlFeatures {
     /// - **MariaDB 不支持**该别名语法（继续用 `VALUES()`）；
     /// - 版本未知/探测失败时保持 `false`（`VALUES()` 在所有 MySQL 5.x/8.x 上都可用）。
     pub upsert_row_alias: bool,
+    /// wodenbase 扩展：`INSERT / UPDATE / DELETE ... RETURNING`（写语句同一次往返返回写后/写前的行）。
+    ///
+    /// 版本串带 `wodenbase` 时为 `true`；普通 MySQL / MariaDB 没有该语法（恒 `false`）。
+    pub dml_returning: bool,
 }
 
 impl SqlFeatures {
@@ -1746,10 +1928,10 @@ impl SqlFeatures {
     /// # 返回值
     /// 特性开关（未知版本一律保守）。
     pub fn from_server(kind: DatabaseKind, info: &ServerInfo) -> Self {
+        let mysql_family = kind.is_mysql_family();
         Self {
-            upsert_row_alias: kind == DatabaseKind::MySql
-                && !info.is_mariadb
-                && info.at_least(8, 0, 19),
+            upsert_row_alias: mysql_family && !info.is_mariadb && info.at_least(8, 0, 19),
+            dml_returning: mysql_family && info.is_wodenbase,
         }
     }
 }
@@ -1814,6 +1996,38 @@ mod tests {
 
         // 未探测 = 保守默认（全部关闭）
         assert!(!SqlFeatures::default().upsert_row_alias);
+        assert!(!SqlFeatures::default().dml_returning);
+    }
+
+    #[test]
+    fn wodenbase_provider_and_version_detection() {
+        // provider 别名归并到 MySQL 协议族（方言行为同 MySQL）
+        for name in ["wodenbase", "WodenBase", "woden", "wb"] {
+            assert_eq!(
+                DatabaseKind::from_provider(name).unwrap(),
+                DatabaseKind::MySql,
+                "provider={name} 应归并到 MySql"
+            );
+        }
+
+        // 真机实测版本串：`8.0.46-wodenbase-1.2.1-20261230`
+        let info = ServerInfo::parse("8.0.46-wodenbase-1.2.1-20261230");
+        assert!(info.is_wodenbase);
+        assert!(!info.is_mariadb);
+        assert_eq!((info.major, info.minor, info.patch), (8, 0, 46));
+        assert!(info.at_least(8, 0, 19));
+        assert_eq!(info.label(), "WodenBase 8.0.46");
+        assert_eq!(info.brand(), "WodenBase");
+        let features = SqlFeatures::from_server(DatabaseKind::MySql, &info);
+        assert!(features.upsert_row_alias, "wodenbase 8.0.46 支持行别名");
+        assert!(features.dml_returning, "wodenbase 支持 RETURNING");
+
+        // 普通 MySQL 不认 wodenbase 扩展
+        let mysql = ServerInfo::parse("8.0.32-0ubuntu0.22.04.2");
+        assert!(!mysql.is_wodenbase);
+        assert!(!SqlFeatures::from_server(DatabaseKind::MySql, &mysql).dml_returning);
+        // 非 MySQL 方言即使版本串带 wodenbase 也不开
+        assert!(!SqlFeatures::from_server(DatabaseKind::PostgreSql, &info).dml_returning);
     }
     /// 追加式拼接必须与原 `quote` / `placeholder` 逐字节一致（热路径零分配优化的等价性护栏）。
     #[test]
@@ -2220,6 +2434,7 @@ mod tests {
             columns: vec!["Code".into()],
             unique: true,
             expression: None,
+            ..Default::default()
         });
         let stmts = DatabaseKind::Sqlite.create_table_sql(&table);
         assert_eq!(stmts.len(), 2);
@@ -2243,12 +2458,14 @@ mod tests {
             columns: vec!["Code".into()],
             unique: true,
             expression: None,
+            ..Default::default()
         });
         table.indexes.push(crate::model::IndexMeta {
             name: None,
             columns: vec!["Title".into()],
             unique: true,
             expression: None,
+            ..Default::default()
         });
         let stmts = DatabaseKind::MySql.create_table_sql(&table);
         let joined = stmts.join("\n");
@@ -2275,6 +2492,7 @@ mod tests {
             unique: false,
             // 多值索引：让 `'x' MEMBER OF (Payload->'$.tags')` 可走索引
             expression: Some("CAST(Payload->'$.tags' AS CHAR(20) ARRAY)".into()),
+            ..Default::default()
         });
         let idx = &table.indexes[0];
 
@@ -2312,6 +2530,7 @@ mod tests {
             columns: Vec::new(),
             unique: false,
             expression: Some("   ".into()),
+            ..Default::default()
         };
         assert!(DatabaseKind::MySql.create_index_sql(&table, &blank).is_none());
     }
@@ -2324,6 +2543,7 @@ mod tests {
             column_name: None,
             data_type: DataType::String,
             raw_type: None,
+            vector_type: None,
             length: -1,
             precision: 0,
             scale: 0,
@@ -2419,6 +2639,7 @@ mod tests {
             column_name: None,
             data_type: DataType::String,
             raw_type: None,
+            vector_type: None,
             length: 10,
             precision: 0,
             scale: 0,
@@ -2590,5 +2811,89 @@ mod tests {
         let mut t2 = table.clone();
         t2.columns = vec![s];
         assert!(DatabaseKind::Sqlite.create_table_sql(&t2)[0].contains("DEFAULT '待处理'"));
+    }
+
+    /// wodenbase 扩展：向量列 + FULLTEXT / HNSW / IVF 索引 + 部分索引（`WHERE`）。
+    #[test]
+    fn wodenbase_vector_and_extension_index_ddl() {
+        use crate::model::IndexMethod;
+        let mut table = sample_table();
+        let mut emb = table.column("Title").unwrap().clone();
+        emb.name = "Emb".into();
+        emb.column_name = None;
+        emb.data_type = DataType::Vector;
+        emb.vector_type = Some("FLOAT16".into());
+        emb.length = 4;
+        emb.nullable = false;
+        table.columns.push(emb);
+
+        // 列类型映射：VECTOR(4, FLOAT16) / VECTOR(8) / 裸 VECTOR
+        let col = table.column("Emb").unwrap().clone();
+        assert_eq!(DatabaseKind::MySql.field_type(&col), "VECTOR(4, FLOAT16)");
+        let mut plain = col.clone();
+        plain.vector_type = None;
+        plain.length = 8;
+        assert_eq!(DatabaseKind::MySql.field_type(&plain), "VECTOR(8)");
+        plain.length = 0;
+        assert_eq!(DatabaseKind::MySql.field_type(&plain), "VECTOR");
+
+        // FULLTEXT 索引
+        let fulltext = IndexMeta {
+            name: Some("ix_order_title_ft".into()),
+            columns: vec!["Title".into()],
+            method: IndexMethod::FullText,
+            ..Default::default()
+        };
+        assert_eq!(
+            DatabaseKind::MySql.create_index_sql(&table, &fulltext).unwrap(),
+            "CREATE FULLTEXT INDEX `ix_order_title_ft` ON `DH_Order`(`Title`)"
+        );
+
+        // HNSW 向量索引（WITH 选项顺序固定）
+        let hnsw = IndexMeta {
+            name: Some("ix_order_emb_hnsw".into()),
+            columns: vec!["Emb".into()],
+            method: IndexMethod::Hnsw,
+            metric: Some("Cosine".into()),
+            m: Some(16),
+            ef_construction: Some(200),
+            quantization: Some("sq8".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            DatabaseKind::MySql.create_index_sql(&table, &hnsw).unwrap(),
+            "CREATE INDEX `ix_order_emb_hnsw` ON `DH_Order`(`Emb`) USING HNSW WITH (metric=cosine, m=16, ef_construction=200, quantization=sq8)"
+        );
+
+        // IVF 向量索引（nlist）
+        let ivf = IndexMeta {
+            name: Some("ix_order_emb_ivf".into()),
+            columns: vec!["Emb".into()],
+            method: IndexMethod::Ivf,
+            metric: Some("L2".into()),
+            nlist: Some(128),
+            ..Default::default()
+        };
+        assert_eq!(
+            DatabaseKind::MySql.create_index_sql(&table, &ivf).unwrap(),
+            "CREATE INDEX `ix_order_emb_ivf` ON `DH_Order`(`Emb`) USING IVF WITH (metric=l2, nlist=128)"
+        );
+
+        // 部分索引（WHERE 谓词）
+        let partial = IndexMeta {
+            name: Some("ix_order_code_active".into()),
+            columns: vec!["Code".into()],
+            where_clause: Some("`Ok` = 1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            DatabaseKind::MySql.create_index_sql(&table, &partial).unwrap(),
+            "CREATE INDEX `ix_order_code_active` ON `DH_Order`(`Code`) WHERE `Ok` = 1"
+        );
+
+        // 非 MySQL 方言不生成这些扩展索引（没有该语法，不静默降级成普通索引）
+        assert!(DatabaseKind::Sqlite.create_index_sql(&table, &fulltext).is_none());
+        assert!(DatabaseKind::PostgreSql.create_index_sql(&table, &hnsw).is_none());
+        assert!(DatabaseKind::Sqlite.create_index_sql(&table, &partial).is_none());
     }
 }

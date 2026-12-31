@@ -112,7 +112,11 @@ fn to_table_meta(info: catalog::TableInfo) -> TableMeta {
                 name: col.name,
                 column_name: None,
                 data_type: col.data_type,
-                raw_type: (!col.raw_type.is_empty()).then_some(col.raw_type),
+                raw_type: (!col.raw_type.is_empty()).then_some(col.raw_type.clone()),
+                // 向量列：从 `vector(4)` / `vector(4, float16)` 里取元素类型（无元素类型则 None）
+                vector_type: (col.data_type == crate::types::DataType::Vector)
+                    .then(|| vector_element_of(&col.raw_type))
+                    .flatten(),
                 length: col.length,
                 precision: col.precision,
                 scale: col.scale,
@@ -146,11 +150,29 @@ fn to_table_meta(info: catalog::TableInfo) -> TableMeta {
                 unique: idx.unique,
                 // 反向工程不产出表达式索引（见上），故恒为 None
                 expression: None,
+                method: idx.method,
+                where_clause: idx.where_clause,
+                metric: idx.vector.metric,
+                m: idx.vector.m,
+                ef_construction: idx.vector.ef_construction,
+                nlist: idx.vector.nlist,
+                quantization: idx.vector.quantization,
             })
             .collect(),
         audit_columns: std::sync::OnceLock::new(),
         extra: Vec::new(),
     }
+}
+
+/// 从向量列类型文本 `vector(4, float16)` 里取元素类型（大写）；只有维度时返回 `None`。
+fn vector_element_of(raw_type: &str) -> Option<String> {
+    let open = raw_type.find('(')?;
+    let close = raw_type.rfind(')')?;
+    let inner = raw_type.get(open + 1..close)?;
+    let mut parts = inner.split(',');
+    let _dim = parts.next()?;
+    let elem = parts.next()?.trim();
+    (!elem.is_empty()).then(|| elem.to_ascii_uppercase())
 }
 
 #[cfg(test)]

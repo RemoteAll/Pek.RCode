@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::dialect::DatabaseKind;
 use crate::error::{Error, Result};
+use crate::model::IndexMethod;
 use crate::session::{DbRow, SqlSession};
 use crate::types::DataType;
 use crate::value::DbValue;
@@ -44,8 +45,23 @@ pub struct ColumnInfo {
     pub description: String,
 }
 
+/// 向量索引参数（wodenbase `information_schema.WB_VECTOR_INDEXES` 的读取结果）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IndexVectorInfo {
+    /// 距离度量（`L2` / `COSINE` / `DOT` / `HAMMING` / `JACCARD`）
+    pub metric: Option<String>,
+    /// HNSW 图连接数
+    pub m: Option<i32>,
+    /// HNSW 构建搜索宽度
+    pub ef_construction: Option<i32>,
+    /// IVF 倒排列表数
+    pub nlist: Option<i32>,
+    /// 量化（`none` / `sq8` / `sq4` / `pq` / `bq`）
+    pub quantization: Option<String>,
+}
+
 /// 索引目录信息（主键索引不列入）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct IndexInfo {
     /// 索引名
     pub name: String,
@@ -53,6 +69,12 @@ pub struct IndexInfo {
     pub columns: Vec<String>,
     /// 是否唯一索引
     pub unique: bool,
+    /// 索引方法（wodenbase 扩展：`FULLTEXT` / `HNSW` / `IVF`；其余库恒 [`IndexMethod::BTree`]）
+    pub method: IndexMethod,
+    /// 部分索引谓词（wodenbase `WB_INDEXES.PREDICATE_SQL`；非部分索引为 `None`）
+    pub where_clause: Option<String>,
+    /// 向量索引参数（仅 wodenbase HNSW / IVF）
+    pub vector: IndexVectorInfo,
 }
 
 /// 表目录信息。
@@ -354,6 +376,7 @@ fn sqlite_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<Index
             name,
             columns,
             unique,
+            ..Default::default()
         });
     }
     Ok(indexes)
@@ -431,7 +454,7 @@ fn read_mysql(session: &mut dyn SqlSession) -> Result<Vec<TableInfo>> {
     )?;
 
     let index_rows = session.query(
-        "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME \
+        "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, INDEX_TYPE \
          FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() \
          ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
         &[],
@@ -485,6 +508,8 @@ fn read_mysql(session: &mut dyn SqlSession) -> Result<Vec<TableInfo>> {
         let index_name = text(row, 1);
         let unique = int(row, 2) == 0;
         let column = text(row, 4);
+        // INDEX_TYPE：BTREE / FULLTEXT / HNSW / IVF（wodenbase 扩展索引）；认不出按 BTree
+        let method = IndexMethod::parse(&text_any(row, 5)).unwrap_or(IndexMethod::BTree);
         if index_name.eq_ignore_ascii_case("PRIMARY") {
             continue;
         }
@@ -500,17 +525,86 @@ fn read_mysql(session: &mut dyn SqlSession) -> Result<Vec<TableInfo>> {
                 name: index_name,
                 columns: if column.is_empty() { Vec::new() } else { vec![column] },
                 unique,
+                method,
+                ..Default::default()
             }),
         }
     }
 
+    // wodenbase 扩展：部分索引谓词（WB_INDEXES）与向量索引参数（WB_VECTOR_INDEXES）。
+    // 普通 MySQL / MariaDB 没这两张表，查询失败直接忽略。
+    enrich_wb_index_details(session, &mut result)?;
+
     Ok(result)
+}
+
+/// 补读 wodenbase 扩展的索引信息（部分索引谓词 + 向量索引参数）。
+///
+/// 普通 MySQL / MariaDB 没有 `WB_INDEXES` / `WB_VECTOR_INDEXES`，查询失败直接忽略。
+fn enrich_wb_index_details(
+    session: &mut dyn SqlSession,
+    tables: &mut [TableInfo],
+) -> Result<()> {
+    let Ok(pred_rows) = session.query(
+        "SELECT TABLE_NAME, INDEX_NAME, PREDICATE_SQL FROM information_schema.WB_INDEXES \
+         WHERE TABLE_SCHEMA = DATABASE()",
+        &[],
+    ) else {
+        return Ok(());
+    };
+    for row in &pred_rows.rows {
+        let tname = text_any(row, 0);
+        let iname = text_any(row, 1);
+        let Some(pred) = non_empty(text_any(row, 2)) else {
+            continue;
+        };
+        if let Some(t) = tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&tname))
+            && let Some(idx) = t.indexes.iter_mut().find(|i| i.name.eq_ignore_ascii_case(&iname))
+        {
+            idx.where_clause = Some(pred);
+        }
+    }
+    let Ok(vec_rows) = session.query(
+        "SELECT TABLE_NAME, INDEX_NAME, DISTANCE_METRIC, M, EF_CONSTRUCTION, REQUESTED_NLIST, NLIST, \
+                QUANTIZATION FROM information_schema.WB_VECTOR_INDEXES WHERE TABLE_SCHEMA = DATABASE()",
+        &[],
+    ) else {
+        return Ok(());
+    };
+    for row in &vec_rows.rows {
+        let tname = text_any(row, 0);
+        let iname = text_any(row, 1);
+        let info = IndexVectorInfo {
+            metric: non_empty(text_any(row, 2)),
+            m: opt_i32(row, 3),
+            ef_construction: opt_i32(row, 4),
+            nlist: opt_i32(row, 5).or_else(|| opt_i32(row, 6)),
+            quantization: non_empty(text_any(row, 7)),
+        };
+        if let Some(t) = tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&tname))
+            && let Some(idx) = t.indexes.iter_mut().find(|i| i.name.eq_ignore_ascii_case(&iname))
+        {
+            idx.vector = info;
+        }
+    }
+    Ok(())
+}
+
+/// 空串（含 NULL 读出的空串）转 `None`；非空去空白。
+fn non_empty(text: String) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// 可选整数（NULL/非数字 → `None`）。
+fn opt_i32(row: &DbRow, i: usize) -> Option<i32> {
+    row.get(i).and_then(DbValue::as_i64).map(|v| v as i32)
 }
 
 /// MySQL：读取单表非主键索引。
 fn mysql_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<IndexInfo>> {
     let set = session.query(
-        "SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME \
+        "SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME, INDEX_TYPE \
          FROM information_schema.STATISTICS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
          ORDER BY INDEX_NAME, SEQ_IN_INDEX",
@@ -520,6 +614,7 @@ fn mysql_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<IndexI
     for row in &set.rows {
         let index_name = text(row, 0);
         let column = text(row, 3);
+        let method = IndexMethod::parse(&text_any(row, 4)).unwrap_or(IndexMethod::BTree);
         if index_name.eq_ignore_ascii_case("PRIMARY") {
             continue;
         }
@@ -534,10 +629,57 @@ fn mysql_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<IndexI
                 name: index_name,
                 columns: if column.is_empty() { Vec::new() } else { vec![column] },
                 unique: int(row, 1) == 0,
+                method,
+                ..Default::default()
             }),
         }
     }
+    enrich_wb_index_details_one(session, table, &mut indexes)?;
     Ok(indexes)
+}
+
+/// 单表版（`mysql_indexes` 用）：补读 wodenbase 的部分索引谓词与向量索引参数。
+fn enrich_wb_index_details_one(
+    session: &mut dyn SqlSession,
+    table: &str,
+    indexes: &mut [IndexInfo],
+) -> Result<()> {
+    let Ok(pred_rows) = session.query(
+        "SELECT INDEX_NAME, PREDICATE_SQL FROM information_schema.WB_INDEXES \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+        &[DbValue::Text(table.to_string())],
+    ) else {
+        return Ok(());
+    };
+    for row in &pred_rows.rows {
+        let iname = text_any(row, 0);
+        if let Some(pred) = non_empty(text_any(row, 1))
+            && let Some(idx) = indexes.iter_mut().find(|i| i.name.eq_ignore_ascii_case(&iname))
+        {
+            idx.where_clause = Some(pred);
+        }
+    }
+    let Ok(vec_rows) = session.query(
+        "SELECT INDEX_NAME, DISTANCE_METRIC, M, EF_CONSTRUCTION, REQUESTED_NLIST, NLIST, QUANTIZATION \
+         FROM information_schema.WB_VECTOR_INDEXES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+        &[DbValue::Text(table.to_string())],
+    ) else {
+        return Ok(());
+    };
+    for row in &vec_rows.rows {
+        let iname = text_any(row, 0);
+        let info = IndexVectorInfo {
+            metric: non_empty(text_any(row, 1)),
+            m: opt_i32(row, 2),
+            ef_construction: opt_i32(row, 3),
+            nlist: opt_i32(row, 4).or_else(|| opt_i32(row, 5)),
+            quantization: non_empty(text_any(row, 6)),
+        };
+        if let Some(idx) = indexes.iter_mut().find(|i| i.name.eq_ignore_ascii_case(&iname)) {
+            idx.vector = info;
+        }
+    }
+    Ok(())
 }
 
 /// MySQL 列类型文本 → 模型类型（`tinyint(1)`/`enum('N','Y')` 视为布尔，与 XCode 约定一致）。
@@ -578,6 +720,8 @@ fn map_mysql_type(
             (DataType::String, args.first().copied().unwrap_or(0), 0, 0)
         }
         "json" => (DataType::Json, 0, 0, 0),
+        // wodenbase 向量类型：`vector(4)` / `vector(4, float16)`（维度进 length）
+        "vector" => (DataType::Vector, args.first().copied().unwrap_or(0), 0, 0),
         "text" | "tinytext" | "mediumtext" | "longtext" | "set" => {
             (DataType::String, 0, 0, 0)
         }
@@ -703,6 +847,7 @@ fn read_postgres(session: &mut dyn SqlSession) -> Result<Vec<TableInfo>> {
                 name: index_name,
                 columns: if column.is_empty() { Vec::new() } else { vec![column] },
                 unique,
+                ..Default::default()
             }),
         }
     }
@@ -738,6 +883,7 @@ fn postgres_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<Ind
                 name: index_name,
                 columns: if column.is_empty() { Vec::new() } else { vec![column] },
                 unique: truthy(row, 1),
+                ..Default::default()
             }),
         }
     }
@@ -879,6 +1025,7 @@ fn read_mssql(session: &mut dyn SqlSession) -> Result<Vec<TableInfo>> {
                 name: index_name,
                 columns: vec![column],
                 unique: truthy(row, 2),
+                ..Default::default()
             }),
         }
     }
@@ -912,6 +1059,7 @@ fn mssql_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<IndexI
                 name: index_name,
                 columns: vec![column],
                 unique: truthy(row, 1),
+                ..Default::default()
             }),
         }
     }
@@ -1112,6 +1260,7 @@ fn oracle_indexes_all(
                     name: index_name,
                     columns: vec![column],
                     unique: text(row, 2).eq_ignore_ascii_case("UNIQUE"),
+                    ..Default::default()
                 },
             )),
         }
@@ -1272,6 +1421,7 @@ fn duckdb_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<Index
             name,
             columns,
             unique,
+            ..Default::default()
         });
     }
     Ok(indexes)
@@ -1507,6 +1657,7 @@ fn read_firebird(session: &mut dyn SqlSession) -> Result<Vec<TableInfo>> {
                 name: index_name,
                 columns: vec![column],
                 unique: int(row, 2) == 1,
+                ..Default::default()
             }),
         }
     }
@@ -1550,6 +1701,7 @@ fn firebird_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<Ind
                 name: index_name,
                 columns: vec![column],
                 unique: int(row, 1) == 1,
+                ..Default::default()
             }),
         }
     }
@@ -1697,6 +1849,7 @@ fn hana_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<IndexIn
                 name: index_name,
                 columns: vec![column],
                 unique: text_true(&text(row, 1)),
+                ..Default::default()
             }),
         }
     }
@@ -1819,6 +1972,7 @@ fn read_db2(session: &mut dyn SqlSession) -> Result<Vec<TableInfo>> {
                 name: index_name,
                 columns: vec![column],
                 unique: text(row, 2).eq_ignore_ascii_case("U"),
+                ..Default::default()
             }),
         }
     }
@@ -1849,6 +2003,7 @@ fn db2_indexes(session: &mut dyn SqlSession, table: &str) -> Result<Vec<IndexInf
                 name: index_name,
                 columns: vec![column],
                 unique: text(row, 1).eq_ignore_ascii_case("U"),
+                ..Default::default()
             }),
         }
     }

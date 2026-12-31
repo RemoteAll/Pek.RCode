@@ -36,11 +36,17 @@ pub enum DataType {
     /// 读写值仍是 [`crate::value::DbValue::Text`]（JSON 原文），字段仍以 `String` 承载，
     /// 因此**与 `String` 在值语义上完全等价**，区别只在于建表类型与反向工程识别。
     Json,
+    /// 向量（wodenbase `VECTOR(n, datatype)`）。
+    ///
+    /// - `Length` = 维度 n；元素类型用 `VectorType` 属性指定（`FLOAT32`/`FLOAT16`/`BFLOAT16`/`INT8`/`BINARY`，缺省 `FLOAT32`）；
+    /// - 值以文本 `[x,y,z]` 往来（与 JSON 同为「文本承载、专用列类型」口径）；
+    /// - 建表/索引语法由 wodenbase 方言生成（其余方言不支持 → 明确报错，不静默降级）。
+    Vector,
 }
 
 impl DataType {
     /// 全部类型（用于遍历/自检）。
-    pub const ALL: [DataType; 12] = [
+    pub const ALL: [DataType; 13] = [
         DataType::Boolean,
         DataType::Byte,
         DataType::Int16,
@@ -53,6 +59,7 @@ impl DataType {
         DataType::DateTime,
         DataType::Binary,
         DataType::Json,
+        DataType::Vector,
     ];
 
     /// 标准名称（与 Model.xml 中的 `DataType` 属性一致）。
@@ -70,6 +77,7 @@ impl DataType {
             DataType::DateTime => "DateTime",
             DataType::Binary => "Binary",
             DataType::Json => "Json",
+            DataType::Vector => "Vector",
         }
     }
 
@@ -88,8 +96,9 @@ impl DataType {
             "datetime" | "date" | "timestamp" => Ok(DataType::DateTime),
             "binary" | "byte[]" | "blob" => Ok(DataType::Binary),
             "json" | "jsonb" => Ok(DataType::Json),
+            "vector" | "embedding" => Ok(DataType::Vector),
             other => Err(Error::Model(format!(
-                "未知的数据类型 \"{other}\"（支持：Boolean/Byte/Int16/Int32/Int64/Single/Double/Decimal/String/DateTime/Binary/Json）"
+                "未知的数据类型 \"{other}\"（支持：Boolean/Byte/Int16/Int32/Int64/Single/Double/Decimal/String/DateTime/Binary/Json/Vector）"
             ))),
         }
     }
@@ -127,6 +136,8 @@ impl DataType {
             DataType::Binary => "Vec<u8>",
             // JSON 原文即字符串，实体字段类型与 `String` 一致
             DataType::Json => "String",
+            // 向量以文本 `[x,y,z]` 承载（与 JSON 同口径）
+            DataType::Vector => "String",
         }
     }
 }

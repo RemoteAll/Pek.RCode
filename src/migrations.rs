@@ -227,6 +227,7 @@ impl Dal {
                         columns: e.columns.clone(),
                         unique: e.unique,
                         expression: None,
+                        ..Default::default()
                     };
                     if let Some(sql) = kind.create_index_sql(table, &idx) {
                         if let Err(err) =

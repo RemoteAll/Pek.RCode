@@ -384,6 +384,11 @@ pub struct ColumnMeta {
     pub data_type: DataType,
     /// 原始类型（`RawType`，反向工程时用于保持目标库字段类型）
     pub raw_type: Option<String>,
+    /// 向量元素类型（`VectorType`，仅 `DataType="Vector"` 时生效）
+    ///
+    /// 取值：`FLOAT32`（缺省）/ `FLOAT16` / `BFLOAT16` / `INT8` / `BINARY`
+    /// （wodenbase `VECTOR(n, datatype)`）。**维度用 `Length` 表达**（`Length="768"`）。
+    pub vector_type: Option<String>,
     /// 长度（`Length`）。语义（与 C# XCode 一致）：
     /// - `> 0`：显式长度（`varchar(n)`）；
     /// - `0`：**未声明** —— [`ColumnMeta::effective_length`] 会按 XCode 默认补成 `50`；
@@ -462,6 +467,8 @@ impl ColumnMeta {
                 if n > 0 { (n as usize) * 4 + 2 } else { 20 }
             }
             DataType::Json => 20,
+            // 向量列：行内按溢出指针估算（与 JSON 同口径）
+            DataType::Vector => 20,
             DataType::Binary => {
                 if self.length > 0 {
                     self.length as usize
@@ -479,8 +486,53 @@ impl ColumnMeta {
     }
 }
 
+/// 索引方法/类型（`<Index Type="…">`；缺省 [`IndexMethod::BTree`]）。
+///
+/// `FullText` / `Hnsw` / `Ivf` 是 wodenbase 扩展（MySQL 8 没有 `HNSW`/`IVF`）；
+/// MySQL 的 `FULLTEXT` 也走 `FullText`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IndexMethod {
+    /// 普通 B-tree / 唯一索引（各库都有；缺省）
+    #[default]
+    BTree,
+    /// 全文索引（`CREATE FULLTEXT INDEX …`；wodenbase / MySQL）
+    FullText,
+    /// wodenbase 向量索引：`USING HNSW`
+    Hnsw,
+    /// wodenbase 向量索引：`USING IVF`
+    Ivf,
+}
+
+impl IndexMethod {
+    /// 解析 `Type` 属性（忽略大小写；不认识的返回 `None`）。
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "btree" | "normal" | "index" => Some(IndexMethod::BTree),
+            "fulltext" | "full_text" | "full text" => Some(IndexMethod::FullText),
+            "hnsw" => Some(IndexMethod::Hnsw),
+            "ivf" => Some(IndexMethod::Ivf),
+            _ => None,
+        }
+    }
+
+    /// 模型里的写法（`BTree` / `FullText` / `HNSW` / `IVF`）。
+    pub fn name(&self) -> &'static str {
+        match self {
+            IndexMethod::BTree => "BTree",
+            IndexMethod::FullText => "FullText",
+            IndexMethod::Hnsw => "HNSW",
+            IndexMethod::Ivf => "IVF",
+        }
+    }
+
+    /// 是否向量索引（HNSW / IVF）。
+    pub fn is_vector(&self) -> bool {
+        matches!(self, IndexMethod::Hnsw | IndexMethod::Ivf)
+    }
+}
+
 /// 索引定义（`<Index>`）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct IndexMeta {
     /// 索引名（缺省由生成器编制；**表达式索引必须显式给出**）
     pub name: Option<String>,
@@ -500,6 +552,20 @@ pub struct IndexMeta {
     /// <Index Name="ix_doc_count" Expression="CAST(Payload-&gt;'$.count' AS UNSIGNED)" />
     /// ```
     pub expression: Option<String>,
+    /// 索引方法（`Type="FullText"` / `"HNSW"` / `"IVF"`；缺省 B-tree）
+    pub method: IndexMethod,
+    /// 部分索引谓词（`Where="Active = 1"`）：只索引满足谓词的行（wodenbase `CREATE INDEX … WHERE …`）
+    pub where_clause: Option<String>,
+    /// 向量索引距离度量（`Metric="Cosine"` / `L2` / `Dot` / `Hamming` / `Jaccard`）
+    pub metric: Option<String>,
+    /// HNSW 图连接数（`M="16"`）
+    pub m: Option<i32>,
+    /// HNSW 构建搜索宽度（`EfConstruction="200"`）
+    pub ef_construction: Option<i32>,
+    /// IVF 倒排列表数（`Nlist="128"`）
+    pub nlist: Option<i32>,
+    /// 向量量化（`Quantization="sq8"` / `sq4` / `pq` / `bq` / `none`）
+    pub quantization: Option<String>,
 }
 
 impl EntityModel {
@@ -661,6 +727,7 @@ impl EntityModel {
                     }),
                 );
                 write_attr(&mut out, "RawType", col.raw_type.as_deref());
+                write_attr(&mut out, "VectorType", col.vector_type.as_deref());
                 if col.length > 0 {
                     write_attr(&mut out, "Length", Some(&col.length.to_string()));
                 }
@@ -716,6 +783,21 @@ impl EntityModel {
                         write_attr(&mut out, "Unique", Some("True"));
                     }
                     write_attr(&mut out, "Expression", idx.expression.as_deref());
+                    if idx.method != IndexMethod::BTree {
+                        write_attr(&mut out, "Type", Some(idx.method.name()));
+                    }
+                    write_attr(&mut out, "Where", idx.where_clause.as_deref());
+                    write_attr(&mut out, "Metric", idx.metric.as_deref());
+                    if let Some(v) = idx.m {
+                        write_attr(&mut out, "M", Some(&v.to_string()));
+                    }
+                    if let Some(v) = idx.ef_construction {
+                        write_attr(&mut out, "EfConstruction", Some(&v.to_string()));
+                    }
+                    if let Some(v) = idx.nlist {
+                        write_attr(&mut out, "Nlist", Some(&v.to_string()));
+                    }
+                    write_attr(&mut out, "Quantization", idx.quantization.as_deref());
                     out.push_str(" />\n");
                 }
                 out.push_str("      </Indexes>\n");
@@ -795,7 +877,7 @@ fn parse_table(node: &Node) -> Result<TableMeta> {
             "Indexes" => {
                 for idx_node in child.children().filter(Node::is_element) {
                     if idx_node.tag_name().name() == "Index" {
-                        let idx = parse_index(&idx_node);
+                        let idx = parse_index(&idx_node)?;
                         // 表达式索引在库里读不回表达式（`information_schema.STATISTICS.COLUMN_NAME` 为 NULL），
                         // 只能按名字做幂等比对，因此必须显式命名
                         if idx.expression.is_some() && idx.name.is_none() {
@@ -858,6 +940,7 @@ fn parse_column(node: &Node, table_name: &str) -> Result<ColumnMeta> {
         column_name: attr_string(node, "ColumnName"),
         data_type,
         raw_type: attr_string(node, "RawType"),
+        vector_type: attr_string(node, "VectorType"),
         length,
         precision: attr_i32(node, "Precision"),
         scale: attr_i32(node, "Scale"),
@@ -882,6 +965,7 @@ fn parse_column(node: &Node, table_name: &str) -> Result<ColumnMeta> {
                 "ColumnName",
                 "DataType",
                 "RawType",
+                "VectorType",
                 "Length",
                 "Precision",
                 "Scale",
@@ -905,7 +989,7 @@ fn parse_column(node: &Node, table_name: &str) -> Result<ColumnMeta> {
 }
 
 /// 解析 `<Index>`。
-fn parse_index(node: &Node) -> IndexMeta {
+fn parse_index(node: &Node) -> Result<IndexMeta> {
     let columns = attr_string(node, "Columns")
         .map(|v| {
             v.split(',')
@@ -915,12 +999,30 @@ fn parse_index(node: &Node) -> IndexMeta {
         })
         .unwrap_or_default();
 
-    IndexMeta {
+    // `Type` 写了就必须认得：静默按 B-tree 建会生成与预期完全不同的索引
+    let method = match attr_string(node, "Type") {
+        Some(text) => IndexMethod::parse(&text).ok_or_else(|| {
+            Error::Model(format!(
+                "索引 {} 的 Type=\"{text}\" 无法识别（支持：BTree / FullText / HNSW / IVF）",
+                attr_string(node, "Name").unwrap_or_default()
+            ))
+        })?,
+        None => IndexMethod::BTree,
+    };
+
+    Ok(IndexMeta {
         name: attr_string(node, "Name"),
         columns,
         unique: attr_bool(node, "Unique"),
         expression: attr_string(node, "Expression"),
-    }
+        method,
+        where_clause: attr_string(node, "Where"),
+        metric: attr_string(node, "Metric"),
+        m: attr_opt_i32(node, "M"),
+        ef_construction: attr_opt_i32(node, "EfConstruction"),
+        nlist: attr_opt_i32(node, "Nlist"),
+        quantization: attr_string(node, "Quantization"),
+    })
 }
 
 /// 读取字符串属性（空串视为 None）。
@@ -936,6 +1038,12 @@ fn attr_i32(node: &Node, name: &str) -> i32 {
     node.attribute(name)
         .and_then(|v| v.trim().parse::<i32>().ok())
         .unwrap_or(0)
+}
+
+/// 读取可选整数属性（缺省 None）。
+fn attr_opt_i32(node: &Node, name: &str) -> Option<i32> {
+    node.attribute(name)
+        .and_then(|v| v.trim().parse::<i32>().ok())
 }
 
 /// 读取布尔属性（与 XCode 一致：True/False，缺省 false）。
@@ -1432,5 +1540,56 @@ mod tests {
 </Table></Tables></EntityModel>"#;
         let err = EntityModel::parse(unnamed).unwrap_err().to_string();
         assert!(err.contains("Name"), "{err}");
+    }
+
+    /// wodenbase 扩展：`<Column DataType="Vector">` 与 `<Index Type="HNSW" … Where="…">` 的解析与往返。
+    #[test]
+    fn wodenbase_vector_column_and_extension_index_roundtrip() {
+        let xml = r#"<EntityModel><Tables><Table Name="Doc" TableName="DH_Doc">
+  <Columns>
+    <Column Name="Id" DataType="Int32" PrimaryKey="True" />
+    <Column Name="Emb" DataType="Vector" Length="768" VectorType="FLOAT16" />
+    <Column Name="Body" DataType="Text" Nullable="True" />
+    <Column Name="Active" DataType="Int32" />
+  </Columns>
+  <Indexes>
+    <Index Name="ix_doc_emb" Columns="Emb" Type="HNSW" Metric="Cosine" M="16" EfConstruction="200" Quantization="sq8" />
+    <Index Name="ix_doc_body" Columns="Body" Type="FullText" />
+    <Index Name="ix_doc_active" Columns="Active" Where="Active = 1" />
+  </Indexes>
+</Table></Tables></EntityModel>"#;
+        let model = EntityModel::parse(xml).unwrap();
+        let table = &model.tables[0];
+        let emb = table.column("Emb").unwrap();
+        assert_eq!(emb.data_type, DataType::Vector);
+        assert_eq!(emb.length, 768);
+        assert_eq!(emb.vector_type.as_deref(), Some("FLOAT16"));
+
+        let idx = &table.indexes[0];
+        assert_eq!(idx.method, crate::model::IndexMethod::Hnsw);
+        assert_eq!(idx.metric.as_deref(), Some("Cosine"));
+        assert_eq!(idx.m, Some(16));
+        assert_eq!(idx.ef_construction, Some(200));
+        assert_eq!(idx.quantization.as_deref(), Some("sq8"));
+        assert_eq!(table.indexes[1].method, crate::model::IndexMethod::FullText);
+        assert_eq!(table.indexes[2].where_clause.as_deref(), Some("Active = 1"));
+        assert_eq!(table.indexes[2].method, crate::model::IndexMethod::BTree);
+
+        // 往返：扩展属性全部保留
+        let out = model.to_xml();
+        let again = EntityModel::parse(&out).unwrap();
+        assert_eq!(again.tables[0].indexes, table.indexes);
+        assert_eq!(
+            again.tables[0].column("Emb").unwrap().vector_type.as_deref(),
+            Some("FLOAT16")
+        );
+
+        // 不认识的 Type 必须报错（不能静默按 B-tree 建）
+        let bad = r#"<EntityModel><Tables><Table Name="Doc">
+  <Columns><Column Name="Id" DataType="Int32" PrimaryKey="True" /></Columns>
+  <Indexes><Index Name="ix_bad" Columns="Id" Type="Bogus" /></Indexes>
+</Table></Tables></EntityModel>"#;
+        let err = EntityModel::parse(bad).unwrap_err().to_string();
+        assert!(err.contains("Type"), "{err}");
     }
 }

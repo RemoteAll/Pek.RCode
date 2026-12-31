@@ -1623,6 +1623,7 @@ mod tests {
         // MySQL 8.0.19+（探测到版本）：改用行别名，避免已废弃的 VALUES()
         let features = SqlFeatures {
             upsert_row_alias: true,
+            ..SqlFeatures::default()
         };
         let sql = multi_write_sql_named_with(
             DatabaseKind::MySql,
